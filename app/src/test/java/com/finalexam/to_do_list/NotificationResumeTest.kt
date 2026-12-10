@@ -5,6 +5,7 @@ import android.app.Application
 import android.app.NotificationManager
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Paint
 import android.os.Looper
 import android.widget.TextView
 import com.finalexam.to_do_list.controller.home.HomeActivity
@@ -14,6 +15,7 @@ import com.finalexam.to_do_list.notification.ReminderCompletionReceiver
 import com.finalexam.to_do_list.notification.ReminderNotificationIntents
 import java.util.concurrent.TimeUnit.SECONDS
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -61,7 +63,9 @@ class NotificationResumeTest {
             shadowOf(Looper.getMainLooper()).idle()
             val detail = requireNotNull(ShadowDialog.getLatestDialog())
             val label = detail.findViewById<TextView>(R.id.completeLabel)
+            val taskTitle = detail.findViewById<TextView>(R.id.taskTitle)
             assertEquals(account.context.getString(R.string.task_detail_complete), label.text.toString())
+            assertFalse(taskTitle.paintFlags and Paint.STRIKE_THRU_TEXT_FLAG != 0)
 
             home.pause().stop()
             sendCompletion(account, taskId, action)
@@ -73,6 +77,7 @@ class NotificationResumeTest {
             assertSame(detail, ShadowDialog.getLatestDialog())
             assertTrue(detail.isShowing)
             assertEquals(account.context.getString(R.string.task_detail_uncomplete), label.text.toString())
+            assertTrue(taskTitle.paintFlags and Paint.STRIKE_THRU_TEXT_FLAG != 0)
         }
     }
 

@@ -8,7 +8,6 @@ import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Bitmap
-import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -42,6 +41,7 @@ import com.finalexam.to_do_list.util.TaskFilter
 import com.finalexam.to_do_list.util.includesHomeTask
 import com.finalexam.to_do_list.util.TaskDefaults
 import com.finalexam.to_do_list.view.ChipFlowLayout
+import com.finalexam.to_do_list.view.setCompletedTitleStyle
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -427,9 +427,7 @@ open class HomeActivity : WorkspaceActivity() {
         }
         row.addView(check, LinearLayout.LayoutParams(dp(40), dp(48)))
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, 0) }
-        content.addView(label(task.title, 14f, ink, true).apply {
-            if (task.done) paintFlags = paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
-        })
+        content.addView(taskTitleLabel(task, 14f))
         content.addView(label(taskMeta(task), 11f, muted).apply { setPadding(0, dp(7), 0, dp(7)) })
         val badgeColor = when (task.priority) { 3 -> 0xFFFCE9EC.toInt(); 1 -> 0xFFE6F3EC.toInt(); else -> 0xFFFFF2D8.toInt() }
         val badge = label(when (task.priority) { 3 -> "Cao"; 1 -> "Thấp"; else -> "Trung bình" }, 10f,
@@ -604,7 +602,7 @@ open class HomeActivity : WorkspaceActivity() {
                 }
                 card.addView(check, LinearLayout.LayoutParams(dp(40), dp(40)))
                 val details = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(2), 0, 0) }
-                details.addView(label(task.title, 15f, ink, true))
+                details.addView(taskTitleLabel(task, 15f))
                 val dueLabel = task.dueAt?.let { Instant.ofEpochMilli(it).atZone(zone).format(DateTimeFormatter.ofPattern("dd/MM, HH:mm")) } ?: "Không có hạn"
                 details.addView(label(listOf(dueLabel, task.category, "${task.sourceIcon} ${task.syncLabel}").filter { it.isNotBlank() }.joinToString(" · "), 12f, if (overdue) Color.rgb(205, 72, 85) else muted).apply { setPadding(0, dp(9), 0, dp(8)) })
                 val badges = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -738,7 +736,7 @@ open class HomeActivity : WorkspaceActivity() {
                     }
                     card.addView(check, LinearLayout.LayoutParams(dp(38), dp(40)))
                     val details = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(2), 0, 0) }
-                    details.addView(label(task.title, 15f, ink, true))
+                    details.addView(taskTitleLabel(task, 15f))
                     details.addView(label(listOf(selected.format(DateTimeFormatter.ofPattern("dd/MM")), task.category).filter { it.isNotBlank() }.joinToString(" · "), 12f, muted).apply { setPadding(0, dp(8), 0, dp(8)) })
                     val (badgeColor, badgeText) = when (task.priority) {
                         3 -> Color.rgb(252, 233, 236) to Color.rgb(190, 66, 82)
@@ -1017,6 +1015,9 @@ open class HomeActivity : WorkspaceActivity() {
         if (task.workspaceUid != null) workspaceDialogs.notice(message, error = true) else toast(message)
     }
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+    private fun taskTitleLabel(task: HomeTask, size: Float) = label(task.title, size, ink, true).apply {
+        setCompletedTitleStyle(task.done)
+    }
     private fun label(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
         text = value; textSize = size; setTextColor(color); if (bold) setTypeface(typeface, Typeface.BOLD)
     }

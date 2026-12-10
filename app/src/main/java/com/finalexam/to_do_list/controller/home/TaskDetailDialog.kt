@@ -23,6 +23,7 @@ import com.finalexam.to_do_list.databinding.DialogTaskDetailBinding
 import com.finalexam.to_do_list.model.local.relation.HomeTask
 import com.finalexam.to_do_list.model.repository.UnifiedTaskRepository
 import com.finalexam.to_do_list.util.TaskDetailText
+import com.finalexam.to_do_list.view.setCompletedTitleStyle
 
 /** Figma detail content adapted to a floating window. */
 internal object TaskDetailDialog {
@@ -58,6 +59,7 @@ internal object TaskDetailDialog {
         val statusBadge = newBadge()
         fun renderCompletion() {
             val done = task.done
+            binding.taskTitle.setCompletedTitleStyle(done)
             val color = if (done) "#358260" else "#4F6BED"
             statusBadge.setBadge(activity.getString(if (done) R.string.task_detail_done else R.string.task_detail_pending),
                 if (done) "#E8F5ED" else "#EAEFFD", color, color)
@@ -121,6 +123,7 @@ internal object TaskDetailDialog {
                         row.addView(check, LinearLayout.LayoutParams(dp(38), dp(42)))
                         val name = TextView(activity).apply {
                             text = subtask.title; textSize = 13f; setTextColor(Color.rgb(27, 31, 59)); isClickable = true
+                            setCompletedTitleStyle(subtask.isDone)
                             setOnClickListener { editSubtask.invoke() }
                         }
                         row.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
