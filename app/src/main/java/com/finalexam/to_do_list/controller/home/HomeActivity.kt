@@ -1085,8 +1085,6 @@ open class HomeActivity : WorkspaceActivity() {
         val red = Color.rgb(204, 69, 82)
         val border = Color.rgb(216, 221, 233)
 
-        val today = LocalDate.now(zone)
-        val now = System.currentTimeMillis()
         var selectionMode = false
         val selectedReminderIds = mutableSetOf<String>()
         var visibleReminderIds = emptySet<String>()
@@ -1174,8 +1172,9 @@ open class HomeActivity : WorkspaceActivity() {
         fun addSectionHeader(
             title: String,
             count: Int,
-            color: Int,
-            rightText: String? = null
+            titleColor: Int,
+            titleSize: Float = 18f,
+            countColor: Int = titleColor
         ) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1183,17 +1182,11 @@ open class HomeActivity : WorkspaceActivity() {
             }
 
             row.addView(
-                text(title, 18f, color, true),
+                text(title, titleSize, titleColor, true),
                 LinearLayout.LayoutParams(0, -2, 1f)
             )
 
-            row.addView(
-                text(
-                    rightText ?: "$count công việc",
-                    14f,
-                    if (rightText != null) muted else color
-                )
-            )
+            row.addView(text("$count công việc", 14f, countColor))
 
             content.addView(
                 row,
@@ -1387,25 +1380,41 @@ open class HomeActivity : WorkspaceActivity() {
         fun buildReminderContent() {
             content.removeAllViews()
 
+            val now = System.currentTimeMillis()
+            val reminderZone = zone
+            val today = Instant.ofEpochMilli(now).atZone(reminderZone).toLocalDate()
+            val startOfTomorrow = today.plusDays(1).atStartOfDay(reminderZone).toInstant().toEpochMilli()
+            val startOfFourthDay = today.plusDays(4).atStartOfDay(reminderZone).toInstant().toEpochMilli()
+            val startOfEighthDay = today.plusDays(8).atStartOfDay(reminderZone).toInstant().toEpochMilli()
+
             val dismissed = NotificationPreferences.dismissedReminders(this)
-            val overdueTasks = tasks
-                .filter {
-                    !it.done && it.dueAt != null && it.dueAt < now && it.reminderKey() !in dismissed
-                }
-                .sortedBy { it.dueAt }
+            val overdueTasks = mutableListOf<HomeTask>()
+            val todayTasks = mutableListOf<HomeTask>()
+            val nextThreeDaysTasks = mutableListOf<HomeTask>()
+            val nextSevenDaysTasks = mutableListOf<HomeTask>()
+            val visibleIds = mutableSetOf<String>()
+            for (task in tasks) {
+                val dueAt = task.dueAt ?: continue
+                if (task.done || dueAt >= startOfEighthDay) continue
+                val reminderId = task.reminderKey()
+                if (reminderId in dismissed) continue
 
-            val upcomingTasks = tasks
-                .filter {
-                    !it.done && it.reminderKey() !in dismissed &&
-                            it.dueAt != null &&
-                            it.dueAt >= now &&
-                            Instant.ofEpochMilli(it.dueAt)
-                                .atZone(zone)
-                                .toLocalDate() == today
+                val group = when {
+                    dueAt < now -> overdueTasks
+                    dueAt < startOfTomorrow -> todayTasks
+                    dueAt < startOfFourthDay -> nextThreeDaysTasks
+                    else -> nextSevenDaysTasks
                 }
-                .sortedBy { it.dueAt }
+                group.add(task)
+                visibleIds.add(reminderId)
+            }
+            val upcomingGroups = listOf(
+                "Hôm nay" to todayTasks,
+                "3 ngày tới" to nextThreeDaysTasks,
+                "7 ngày tới" to nextSevenDaysTasks
+            )
 
-            visibleReminderIds = (overdueTasks + upcomingTasks).map { it.reminderKey() }.toSet()
+            visibleReminderIds = visibleIds
             selectedReminderIds.retainAll(visibleReminderIds)
             updateSelectionActions()
 
@@ -1438,45 +1447,31 @@ open class HomeActivity : WorkspaceActivity() {
                     }
                 )
             } else {
-                overdueTasks.forEach {
+                overdueTasks.sortedBy { it.dueAt }.forEach {
                     addReminderCard(it, true)
                 }
             }
 
             // Sắp đến hạn
-            val upcomingHeader = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-
-            upcomingHeader.addView(
-                text("Sắp đến hạn", 18f, ink, true),
-                LinearLayout.LayoutParams(0, -2, 1f)
-            )
-
-            upcomingHeader.addView(
-                text("Hôm nay · ${upcomingTasks.size}", 14f, muted)
-            )
-
             content.addView(
-                upcomingHeader,
+                text("Sắp đến hạn", 18f, ink, true),
                 LinearLayout.LayoutParams(-1, -2).apply {
                     topMargin = dp(14)
                     bottomMargin = dp(14)
                 }
             )
 
-            if (upcomingTasks.isEmpty()) {
+            for ((groupTitle, groupTasks) in upcomingGroups) {
+                addSectionHeader(groupTitle, groupTasks.size, ink, titleSize = 15f, countColor = muted)
+                groupTasks.sortedBy { it.dueAt }.forEach { addReminderCard(it, false) }
+            }
+            if (upcomingGroups.all { (_, groupTasks) -> groupTasks.isEmpty() }) {
                 content.addView(
-                    text("Không có công việc sắp đến hạn hôm nay", 13f, muted)
+                    text("Không có công việc sắp đến hạn", 13f, muted)
                         .apply {
                             setPadding(0, dp(8), 0, dp(20))
                         }
                 )
-            } else {
-                upcomingTasks.forEach {
-                    addReminderCard(it, false)
-                }
             }
         }
 
