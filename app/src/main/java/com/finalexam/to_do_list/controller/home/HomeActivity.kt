@@ -30,6 +30,7 @@ import com.finalexam.to_do_list.model.local.relation.HomeTask
 import com.finalexam.to_do_list.model.local.relation.TrashTask
 import com.finalexam.to_do_list.model.repository.AuthRepository
 import com.finalexam.to_do_list.model.repository.*
+import androidx.annotation.DrawableRes
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -1752,12 +1753,13 @@ open class HomeActivity : WorkspaceActivity() {
         }
 
         fun settingRow(
-            icon: String,
+            icon: String = "",
             title: String,
             isSwitch: Boolean = false,
             checked: Boolean = true,
             danger: Boolean = false,
             summary: TextView? = null,
+            @DrawableRes iconRes: Int? = null,
             onSwitchChanged: ((Boolean) -> Unit)? = null
         ): LinearLayout {
             val row = LinearLayout(this).apply {
@@ -1767,17 +1769,21 @@ open class HomeActivity : WorkspaceActivity() {
                 minimumHeight = dp(64)
             }
 
-            val iconBox = TextView(this).apply {
-                text = icon
-                textSize = 22f
-                gravity = Gravity.CENTER
-                setTextColor(if (danger) red else blue)
-                background = rounded(
-                    if (danger) Color.rgb(253, 237, 239)
-                    else Color.rgb(235, 239, 255),
-                    12
-                )
+            val iconColor = if (danger) red else blue
+            val iconBox = if (iconRes != null) {
+                ImageView(this).apply {
+                    setImageResource(iconRes)
+                    imageTintList = ColorStateList.valueOf(iconColor)
+                    scaleType = ImageView.ScaleType.CENTER
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+            } else {
+                text(icon, 22f, iconColor).apply { gravity = Gravity.CENTER }
             }
+            iconBox.background = rounded(
+                if (danger) Color.rgb(253, 237, 239) else Color.rgb(235, 239, 255),
+                12
+            )
 
             row.addView(
                 iconBox,
@@ -1964,7 +1970,7 @@ open class HomeActivity : WorkspaceActivity() {
         )
 
         accountCard.addView(
-            settingRow("♧", "Nhắc nhở của tôi").apply {
+            settingRow(title = "Nhắc nhở của tôi", iconRes = R.drawable.ic_bell).apply {
                 isClickable = true; isFocusable = true
                 setOnClickListener { openNotificationPage { showPersonalScreen() } }
             }
@@ -1990,10 +1996,10 @@ open class HomeActivity : WorkspaceActivity() {
 
         settingsCard.addView(
             settingRow(
-                "♧",
-                "Bật thông báo",
+                title = "Bật thông báo",
                 isSwitch = true,
                 checked = NotificationPreferences.isEnabled(this),
+                iconRes = R.drawable.ic_bell,
                 onSwitchChanged = { enabled ->
 
                     NotificationPreferences.setEnabled(this, enabled)
