@@ -5,7 +5,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Patterns
-import com.finalexam.to_do_list.model.local.AppDatabase
 import com.finalexam.to_do_list.model.remote.AuthUser
 import com.finalexam.to_do_list.model.remote.EmailAuthGateway
 import com.finalexam.to_do_list.model.remote.FirebaseEmailAuthGateway
@@ -15,13 +14,15 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
-/** Firebase alone authenticates accounts; guest data is never uploaded on login. */
+/** Firebase authenticates accounts before the application prepares their workspace. */
 class AuthRepository internal constructor(
     private val gateway: EmailAuthGateway,
     private val profiles: AccountProfileStore,
     private val executor: Executor,
     private val dispatch: (() -> Unit) -> Unit,
-    private val elapsedTime: () -> Long = { SystemClock.elapsedRealtime() }
+    private val elapsedTime: () -> Long = { SystemClock.elapsedRealtime() },
+    private val onSignOut: (String) -> Unit = {},
+    private val onProfileChanged: (String) -> Unit = {}
 ) {
     private class Attempt {
         val cancelled = AtomicBoolean(false)
@@ -34,8 +35,10 @@ class AuthRepository internal constructor(
     val configured get() = gateway.configured
     val user: AuthUser? get() = if (active.get() == null) gateway.currentUser else null
     fun signOut() {
+        val previousUid = user?.uid
         active.get()?.cancelled?.set(true)
         gateway.signOut()
+        previousUid?.let(onSignOut)
     }
 
     /** Returns cancellation for this attempt only; passwords are never stored by the repository. */
@@ -183,6 +186,30 @@ class AuthRepository internal constructor(
         gateway.resetPassword(email.trim(), callback)
     }
 
+    fun updateDisplayName(name: String, callback: (Result<AuthUser>) -> Unit) {
+        val current = user ?: return callback(Result.failure(AuthFailure.SESSION_REQUIRED))
+        val normalized = name.trim()
+        if (normalized.isEmpty()) return callback(Result.failure(AuthFailure.NAME_REQUIRED))
+        gateway.updateDisplayName(current.uid, normalized) { result ->
+            result.fold({ updated ->
+                if (gateway.currentUser?.uid != current.uid || updated.uid != current.uid) {
+                    callback(Result.failure(AuthFailure.CANCELLED))
+                } else executor.execute {
+                    val cached = runCatching { profiles.cache(updated) }
+                    dispatch {
+                        val saved = when {
+                            gateway.currentUser?.uid != current.uid -> Result.failure(AuthFailure.CANCELLED)
+                            cached.isFailure -> Result.failure(AuthFailure.LOCAL_STORAGE)
+                            else -> Result.success(updated)
+                        }
+                        saved.onSuccess { onProfileChanged(it.uid) }
+                        callback(saved)
+                    }
+                }
+            }, { callback(Result.failure(it as? AuthFailure ?: AuthFailure.UNKNOWN)) })
+        }
+    }
+
     /** Cache SDK-restored identity without forcing a new online sign-in. */
     fun refreshProfile(callback: (Result<Unit>) -> Unit = {}) {
         val current = user ?: return callback(Result.success(Unit))
@@ -219,8 +246,19 @@ class AuthRepository internal constructor(
             instance ?: context.applicationContext.let { app ->
                 val main = Handler(Looper.getMainLooper())
                 AuthRepository(FirebaseEmailAuthGateway(app),
-                    RoomAccountProfileStore { AppDatabase.accountBuilder(app, it).build() },
-                    Executors.newSingleThreadExecutor(), { action -> main.post { action() }; Unit })
+                    AccountProfileStore { user ->
+                        AccountSession.current(app)?.takeIf { it.uid == user.uid }?.let { session ->
+                            AccountSession.access(app, session) { database.cacheProfile(user) }
+                        }
+                    },
+                    Executors.newSingleThreadExecutor(), { action -> main.post { action() }; Unit },
+                    onSignOut = { uid ->
+                        AccountSession.revoke(app, uid)
+                        WorkspaceSync.signOut(app, uid)
+                    },
+                    onProfileChanged = { uid ->
+                        AccountSession.current(app)?.takeIf { it.uid == uid }?.let { WorkspaceSync.profileChanged(app, it) }
+                    })
             }.also { instance = it }
         }
     }

@@ -9,20 +9,24 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.core.view.ViewCompat
+import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.finalexam.to_do_list.R
 import com.finalexam.to_do_list.databinding.DialogTaskDetailBinding
 import com.finalexam.to_do_list.model.local.relation.HomeTask
-import com.finalexam.to_do_list.model.repository.GuestTaskRepository
+import com.finalexam.to_do_list.model.repository.UnifiedTaskRepository
 import com.finalexam.to_do_list.util.TaskDetailText
 
-/** Figma detail content adapted to a floating window. Subtasks are deliberately omitted. */
+/** Figma detail content adapted to a floating window. */
 internal object TaskDetailDialog {
-    fun show(activity: ComponentActivity, task: HomeTask, repository: GuestTaskRepository,
+    fun show(activity: ComponentActivity, task: HomeTask, repository: UnifiedTaskRepository,
              onEdit: () -> Unit, onDelete: (AlertDialog) -> Unit, onChanged: () -> Unit) {
         val binding = DialogTaskDetailBinding.inflate(activity.layoutInflater)
         val dialog = AlertDialog.Builder(activity).create()
@@ -54,10 +58,97 @@ internal object TaskDetailDialog {
         binding.due.text = TaskDetailText.due(task)
         binding.reminder.text = TaskDetailText.reminder(task)
         binding.category.text = task.category
+        binding.categoryRow.isVisible = task.category.isNotBlank()
+        val showParticipant = binding.categoryRow.isVisible && task.isCategoryShared
+        binding.participantRow.isVisible = showParticipant
         binding.participant.text = task.participantNames?.takeIf { it.isNotBlank() }
             ?: activity.getString(R.string.task_detail_no_participant)
         binding.description.text = task.description.takeIf { it.isNotBlank() }
             ?: activity.getString(R.string.task_detail_no_description)
+
+        fun showSubtasks() {
+            repository.subtasks(task) { result ->
+                if (activity.isFinishing || activity.isDestroyed) return@subtasks
+                result.fold({ items ->
+                    binding.subtaskList.removeAllViews()
+                    if (items.isEmpty()) {
+                        binding.subtaskList.addView(TextView(activity).apply {
+                            text = "Chưa có công việc con"; textSize = 12f; setTextColor(Color.rgb(119, 125, 139))
+                            setPadding(0, dp(6), 0, dp(8))
+                        })
+                    }
+                    items.forEach { subtask ->
+                        val row = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(2), 0, dp(2)) }
+                        lateinit var editSubtask: () -> Unit
+                        editSubtask = {
+                            val input = EditText(activity).apply { setSingleLine(true); setText(subtask.title); setSelection(text.length); filters = arrayOf(android.text.InputFilter.LengthFilter(200)) }
+                            AlertDialog.Builder(activity).setTitle("Sửa công việc con").setView(input)
+                                .setNegativeButton("Hủy", null).setPositiveButton("Lưu") { _, _ ->
+                                    repository.changeSubtask(task, subtask, input.text.toString(), subtask.isDone) { changed ->
+                                        if (changed.isSuccess) showSubtasks() else binding.error.apply { visibility = View.VISIBLE; text = "Không thể sửa công việc con." }
+                                    }
+                                }.show()
+                        }
+                        val check = CheckBox(activity).apply {
+                            isChecked = subtask.isDone; setButtonDrawable(R.drawable.task_checkbox); buttonTintList = null
+                            contentDescription = if (subtask.isDone) "Bỏ hoàn thành ${subtask.title}" else "Hoàn thành ${subtask.title}"
+                            setOnCheckedChangeListener { _, checked ->
+                                isEnabled = false
+                                repository.changeSubtask(task, subtask, subtask.title, checked) { changed ->
+                                    if (changed.isFailure) binding.error.apply { visibility = View.VISIBLE; text = "Không thể cập nhật công việc con." }
+                                    else showSubtasks()
+                                }
+                            }
+                        }
+                        row.addView(check, LinearLayout.LayoutParams(dp(38), dp(42)))
+                        val name = TextView(activity).apply {
+                            text = subtask.title; textSize = 13f; setTextColor(Color.rgb(27, 31, 59)); isClickable = true
+                            setOnClickListener { editSubtask.invoke() }
+                        }
+                        row.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+                        row.addView(TextView(activity).apply {
+                            text = "Xóa"; textSize = 12f; setTextColor(Color.rgb(190, 66, 82)); gravity = Gravity.CENTER
+                            setPadding(dp(8), dp(8), dp(4), dp(8)); isClickable = true
+                            setOnClickListener {
+                                AlertDialog.Builder(activity).setMessage("Xóa công việc con này?")
+                                    .setNegativeButton("Hủy", null)
+                                    .setPositiveButton("Xóa") { _, _ ->
+                                        repository.changeSubtask(task, subtask, null, subtask.isDone) { deleted ->
+                                            if (deleted.isSuccess) showSubtasks() else binding.error.apply { visibility = View.VISIBLE; text = "Không thể xóa công việc con." }
+                                        }
+                                    }.show()
+                            }
+                        })
+                        if (!task.canEdit) {
+                            for (index in 0 until row.childCount) row.getChildAt(index).isEnabled = false
+                        }
+                        binding.subtaskList.addView(row, LinearLayout.LayoutParams(-1, -2))
+                    }
+                }, { binding.error.apply { visibility = View.VISIBLE; text = "Không thể tải công việc con." } })
+            }
+        }
+        binding.addSubtask.setOnClickListener {
+            WorkspaceDialogs(activity).form(
+                title = activity.getString(R.string.subtask_add_title),
+                label = activity.getString(R.string.subtask_name),
+                submitLabel = activity.getString(R.string.subtask_add_action),
+                maxLength = 200
+            ) { title, finish ->
+                if (title.isBlank()) {
+                    finish(activity.getString(R.string.subtask_name_required))
+                    return@form
+                }
+                repository.addSubtask(task, title) { result ->
+                    result.fold({
+                        finish(null)
+                        showSubtasks()
+                    }, {
+                        finish(activity.getString(R.string.subtask_add_error))
+                    })
+                }
+            }
+        }
+        showSubtasks()
         binding.completeLabel.setText(if (task.done) R.string.task_detail_uncomplete else R.string.task_detail_complete)
         binding.complete.contentDescription = binding.completeLabel.text
         binding.complete.accessibilityDelegate = object : View.AccessibilityDelegate() {
@@ -65,6 +156,20 @@ internal object TaskDetailDialog {
                 super.onInitializeAccessibilityNodeInfo(host, info)
                 info.className = "android.widget.Button"
             }
+        }
+        if (!task.canEdit) {
+            binding.edit.visibility = View.GONE
+            binding.delete.visibility = View.GONE
+            binding.addSubtask.visibility = View.GONE
+            binding.complete.visibility = View.GONE
+        } else if (showParticipant && task.workspaceUid != null) {
+            binding.participant.setOnClickListener {
+                repository.participant(task) { result ->
+                    if (result.isSuccess) { dialog.dismiss(); onChanged() }
+                    else { binding.error.visibility = View.VISIBLE; binding.error.text = "Không thể cập nhật người nhận." }
+                }
+            }
+            binding.participant.append("\nChạm để tự nhận hoặc rút")
         }
         binding.close.setOnClickListener { dialog.dismiss() }
         binding.edit.setOnClickListener { dialog.dismiss(); onEdit() }
@@ -75,7 +180,7 @@ internal object TaskDetailDialog {
             binding.edit.isEnabled = false; binding.delete.isEnabled = false
             dialog.setCancelable(false); dialog.setCanceledOnTouchOutside(false)
             binding.close.isEnabled = false
-            repository.toggle(task.id) { result ->
+            repository.toggle(task) { result ->
                 if (activity.isFinishing || activity.isDestroyed) return@toggle
                 if (result.isSuccess) { dialog.dismiss(); onChanged() }
                 else if (dialog.isShowing) {

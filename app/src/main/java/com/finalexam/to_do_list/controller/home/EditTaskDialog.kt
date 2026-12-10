@@ -20,8 +20,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.finalexam.to_do_list.R
 import com.finalexam.to_do_list.databinding.ActivityAddTaskBinding
 import com.finalexam.to_do_list.model.local.relation.HomeTask
-import com.finalexam.to_do_list.model.repository.GuestTaskRepository
-import com.finalexam.to_do_list.util.TaskDefaults
+import com.finalexam.to_do_list.model.repository.UnifiedTaskRepository
 import com.finalexam.to_do_list.util.TaskDetailText
 import java.time.Instant
 import java.time.ZoneId
@@ -30,7 +29,7 @@ import java.util.Calendar
 
 /** Uses the exact add form layout inside a floating, scrollable dialog. */
 internal object EditTaskDialog {
-    fun show(activity: ComponentActivity, task: HomeTask, repository: GuestTaskRepository,
+    fun show(activity: ComponentActivity, task: HomeTask, repository: UnifiedTaskRepository,
              onDelete: (AlertDialog) -> Unit, onSaved: () -> Unit) {
         val form = ActivityAddTaskBinding.inflate(activity.layoutInflater)
         val dialog = AlertDialog.Builder(activity).create()
@@ -38,7 +37,7 @@ internal object EditTaskDialog {
         var busy = false
         var dueAt = task.dueAt
         var priority = task.priority
-        var category = task.category
+        var repeatType = task.repeatType
         var reminderChanged = false
         val originalOffset = task.remindAt?.let { at -> task.dueAt?.minus(at)?.div(60_000L) }
         var reminderMinutes: Long? = originalOffset
@@ -81,24 +80,14 @@ internal object EditTaskDialog {
         fun adapter(values: List<String>) = ArrayAdapter(activity, R.layout.item_task_selected, values).apply {
             setDropDownViewResource(R.layout.item_task_dropdown)
         }
-        val categories = (TaskDefaults.categories + task.category).distinct()
-        form.categories.adapter = adapter(categories)
-        form.categories.setSelection(categories.indexOf(category))
-        form.categories.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) { category = categories[position] }
-        }
+        form.categories.adapter = adapter(listOf(task.category))
+        form.categories.isEnabled = false
         form.repeats.adapter = adapter(listOf("Không", "Hằng ngày", "Hằng tuần", "Hằng tháng"))
         form.repeats.setSelection(initialRepeat)
         form.repeats.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (position != initialRepeat) {
-                    form.repeats.setSelection(initialRepeat)
-                    AlertDialog.Builder(activity).setTitle(R.string.task_editor_repeat)
-                        .setMessage("Thay đổi lịch lặp chưa được triển khai. Lịch lặp hiện tại được giữ nguyên.")
-                        .setPositiveButton("Đã hiểu", null).show()
-                }
+                repeatType = repeats[position]
             }
         }
         form.reminder.text = TaskDetailText.reminder(task)
@@ -153,9 +142,9 @@ internal object EditTaskDialog {
                     }
                 }
             }
-            if (reminderChanged) repository.updateWithReminder(task.id, form.taskTitle.text.toString(), form.description.text.toString(),
-                category, priority, dueAt, reminderMinutes, callback)
-            else repository.save(task.id, form.taskTitle.text.toString(), form.description.text.toString(), category, priority, dueAt, callback)
+            repository.updateTask(task, form.taskTitle.text.toString(), form.description.text.toString(),
+                priority, dueAt, if (reminderChanged) reminderMinutes else null,
+                reminderChanged, repeatType, callback)
         }
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_DESTROY) dialog.dismiss() }
         activity.lifecycle.addObserver(observer)
