@@ -20,6 +20,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.finalexam.to_do_list.R
 import com.finalexam.to_do_list.databinding.ActivityAddTaskBinding
 import com.finalexam.to_do_list.model.local.relation.HomeTask
+import com.finalexam.to_do_list.model.repository.ReminderTimeElapsed
 import com.finalexam.to_do_list.model.repository.UnifiedTaskRepository
 import com.finalexam.to_do_list.util.TaskDetailText
 import java.time.Instant
@@ -138,7 +139,11 @@ internal object EditTaskDialog {
                 if (!activity.isFinishing && !activity.isDestroyed) {
                     if (result.isSuccess) { dialog.dismiss(); onSaved() }
                     else if (dialog.isShowing) {
-                        setBusy(false); form.error.setText(R.string.task_editor_save_error); form.error.visibility = View.VISIBLE
+                        setBusy(false)
+                        form.error.setText(if (result.exceptionOrNull() is ReminderTimeElapsed) {
+                            R.string.task_editor_reminder_elapsed
+                        } else R.string.task_editor_save_error)
+                        form.error.visibility = View.VISIBLE
                     }
                 }
             }

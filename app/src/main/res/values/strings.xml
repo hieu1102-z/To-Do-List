@@ -35,4 +35,5 @@
     <string name="home_all_tasks">Tất cả công việc</string>
     <string name="home_category_picker">Chọn danh mục. Đang hiển thị %1$s.</string>
     <string name="home_task_count">· %1$d công việc</string>
+    <string name="reminder_mark_complete">Đánh dấu hoàn thành</string>
 </resources>

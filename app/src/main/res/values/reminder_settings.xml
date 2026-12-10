@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="exact_reminder_status" type="id" />
+    <string name="exact_reminder_settings">Nhắc nhở đúng giờ</string>
+    <string name="exact_reminder_allowed">Đã cấp quyền báo thức chính xác.</string>
+    <string name="exact_reminder_delayed">Chưa cấp quyền báo thức chính xác. Nhắc nhở có thể đến trễ.</string>
+    <string name="exact_reminder_settings_unavailable">Không thể mở cài đặt báo thức chính xác.</string>
+    <string name="reminder_task_unavailable">Công việc từ thông báo không còn khả dụng.</string>
+</resources>

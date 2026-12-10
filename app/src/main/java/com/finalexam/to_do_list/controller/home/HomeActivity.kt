@@ -3,6 +3,7 @@ package com.finalexam.to_do_list.controller.home
 import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -10,7 +11,9 @@ import android.graphics.Bitmap
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
 import android.text.Editable
@@ -54,6 +57,8 @@ import androidx.activity.OnBackPressedCallback
 import com.finalexam.to_do_list.notification.NotificationHelper
 import android.widget.Toast
 import com.finalexam.to_do_list.notification.NotificationPreferences
+import com.finalexam.to_do_list.notification.ReminderNotificationIntents
+import com.finalexam.to_do_list.notification.TaskReminderScheduler
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 
@@ -82,6 +87,8 @@ open class HomeActivity : WorkspaceActivity() {
     private var searchRefresh: (() -> Unit)? = null
     private var profileAvatarImage: ImageView? = null
     private var session: AccountSession? = null
+    private var pendingReminderIntent: Intent? = null
+    private var taskDetailDialog: TaskDetailDialog.OpenDialog? = null
     private val profileAvatarPicker = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) saveAvatar { file ->
             checkNotNull(contentResolver.openInputStream(uri)).use { source ->
@@ -150,8 +157,13 @@ open class HomeActivity : WorkspaceActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingReminderIntent = if (savedInstanceState?.containsKey(STATE_PENDING_REMINDER_URI) == true) {
+            savedInstanceState.getString(STATE_PENDING_REMINDER_URI)?.let { Intent(Intent.ACTION_VIEW, Uri.parse(it)) }
+        } else {
+            intent.takeIf { ReminderNotificationIntents.taskTarget(it) != null }
+        }
         session = AccountSession.current(this)
-        if (session == null) { openEntrance(); return }
+        if (session == null) { openEntrance(pendingReminderIntent); return }
         binding = ActivityHomeBinding.inflate(layoutInflater)
         setContentView(binding.root)
         applyInsets(binding.root)
@@ -209,12 +221,22 @@ open class HomeActivity : WorkspaceActivity() {
         render()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (ReminderNotificationIntents.taskTarget(intent) == null) return
+        setIntent(intent)
+        pendingReminderIntent = intent
+        if (::repository.isInitialized && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) reload()
+    }
+
     override fun onResume() {
         super.onResume()
-        if (!isFinishing && (session == null || AccountSession.current(this) !== session)) { openEntrance(); return }
+        if (isFinishing) return
+        if (session == null || AccountSession.current(this) !== session) { openEntrance(pendingReminderIntent); return }
 
         if (::repository.isInitialized) {
             updateNotificationBadge()
+            updateExactReminderStatus()
             auth.refreshProfile()
             repository.start()
             reload()
@@ -229,6 +251,7 @@ open class HomeActivity : WorkspaceActivity() {
         outState.putBoolean("categoryWritable", categoryWritable)
         outState.putString("selectedDate", selectedDate?.toString())
         outState.putInt("navigation", selectedNavigation)
+        outState.putString(STATE_PENDING_REMINDER_URI, pendingReminderIntent?.dataString)
         super.onSaveInstanceState(outState)
     }
 
@@ -254,19 +277,53 @@ open class HomeActivity : WorkspaceActivity() {
         }
     }
 
+    private fun updateExactReminderStatus() {
+        val status = findViewById<TextView>(R.id.exact_reminder_status) ?: return
+        status.setText(
+            if (TaskReminderScheduler.canScheduleExactAlarms(this)) R.string.exact_reminder_allowed
+            else R.string.exact_reminder_delayed
+        )
+    }
+
+    private fun openExactReminderSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val appUri = Uri.fromParts("package", packageName, null)
+        try {
+            startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, appUri))
+        } catch (_: ActivityNotFoundException) {
+            toast(getString(R.string.exact_reminder_settings_unavailable))
+        }
+    }
+
     private fun reload() {
         loading = true
         failed = false
+        val reminderRequest = pendingReminderIntent
         repository.loadHome { result ->
-            if (isFinishing || isDestroyed) return@loadHome
+            if (isFinishing || isDestroyed || AccountSession.current(this) !== session) return@loadHome
             loading = false
             result.fold(::applyHomeContent, { failed = true; toast("Không thể đọc dữ liệu. Chạm thông báo để thử lại.") })
             render()
+            if (reminderRequest != null && pendingReminderIntent === reminderRequest &&
+                lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                result.onSuccess {
+                    pendingReminderIntent = null
+                    openReminderTask(reminderRequest, it.tasks)
+                }
+            }
         }
+    }
+
+    private fun openReminderTask(request: Intent, tasks: List<HomeTask>) {
+        val target = ReminderNotificationIntents.taskTarget(request) ?: return
+        val task = if (target.uid == session?.uid) tasks.firstOrNull { it.id == target.taskId && it.workspaceUid == target.uid }
+            else null
+        if (task == null) toast(getString(R.string.reminder_task_unavailable)) else showTaskDetail(task)
     }
 
     private fun applyHomeContent(content: HomeContent) {
         tasks = content.tasks
+        taskDetailDialog?.refresh(tasks)
         updateCategoryOptions(content.categories)
     }
 
@@ -900,16 +957,20 @@ open class HomeActivity : WorkspaceActivity() {
         openEntrance()
     }
 
-    private fun openEntrance() {
-        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+    private fun openEntrance(reminderRequest: Intent? = null) {
+        val next = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        if (reminderRequest != null) next.setAction(reminderRequest.action).setData(reminderRequest.data)
+        startActivity(next)
         finish()
     }
 
     private fun showTaskDetail(task: HomeTask) {
-        TaskDetailDialog.show(this, task, repository,
-            onEdit = { editTask(task) },
-            onDelete = { dialog -> confirmDelete(task) { dialog.dismiss() } },
-            onChanged = { refreshTasks() })
+        taskDetailDialog?.dialog?.dismiss()
+        taskDetailDialog = TaskDetailDialog.show(this, task, repository,
+            onEdit = ::editTask,
+            onDelete = { dialog, current -> confirmDelete(current) { dialog.dismiss() } },
+            onChanged = { refreshTasks() },
+            onDismissed = { if (taskDetailDialog?.dialog === it) taskDetailDialog = null })
     }
 
     private fun editTask(task: HomeTask?) {
@@ -1663,6 +1724,7 @@ open class HomeActivity : WorkspaceActivity() {
             isSwitch: Boolean = false,
             checked: Boolean = true,
             danger: Boolean = false,
+            summary: TextView? = null,
             onSwitchChanged: ((Boolean) -> Unit)? = null
         ): LinearLayout {
             val row = LinearLayout(this).apply {
@@ -1697,6 +1759,7 @@ open class HomeActivity : WorkspaceActivity() {
             content.addView(
                 text(title, 14f, if (danger) red else ink)
             )
+            summary?.let { content.addView(it) }
 
             row.addView(
                 content,
@@ -1916,6 +1979,19 @@ open class HomeActivity : WorkspaceActivity() {
                 }
             )
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val exactReminderStatus = text("", 12f, muted).apply {
+                id = R.id.exact_reminder_status
+                setPadding(0, dp(4), 0, 0)
+            }
+            settingsCard.addView(divider(), LinearLayout.LayoutParams(-1, dp(1)))
+            settingsCard.addView(
+                settingRow("◷", getString(R.string.exact_reminder_settings), summary = exactReminderStatus).apply {
+                    isFocusable = true
+                    setOnClickListener { openExactReminderSettings() }
+                }
+            )
+        }
 
         content.addView(
             settingsCard,
@@ -1962,8 +2038,12 @@ open class HomeActivity : WorkspaceActivity() {
         )
 
         showScreenWithNavigation(root, 3)
+        updateExactReminderStatus()
     }
 
+    private companion object {
+        const val STATE_PENDING_REMINDER_URI = "pendingReminderUri"
+    }
 }
 
 internal class TrashRefresh(

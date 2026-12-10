@@ -18,8 +18,10 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
     val currentUid get() = AccountSession.current(context)?.uid
     private val now get() = System.currentTimeMillis()
 
-    private fun <T> account(uid: String?, mutate: Boolean = false, callback: (Result<T>) -> Unit,
-                            work: AccountWorkspace.() -> T) {
+    private fun <T> account(
+        uid: String?, mutate: Boolean = false, callback: (Result<T>) -> Unit,
+        savedReminder: (T) -> Pair<String, Long>? = { null }, work: AccountWorkspace.() -> T
+    ) {
         val session = AccountSession.current(context)?.takeIf { it.uid == uid }
             ?: return callback(Result.failure(AuthFailure.SESSION_REQUIRED))
         executor.execute {
@@ -28,7 +30,7 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
                     if (!mutate) work() else {
                         val value = transaction { work() }
                         if (AccountSession.current(context) === session) {
-                            AccountReminders.reconcile(context, this)
+                            AccountReminders.reconcile(context, this, justSaved = savedReminder(value))
                             WorkspaceSync.request(context, session)
                             WorkspaceSync.changed()
                         }
@@ -79,8 +81,8 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
 
     fun create(title: String, description: String, destination: WorkspaceCategory, priority: Int,
                dueAt: Long?, reminderMinutes: Long?, repeatType: String, callback: (Result<Unit>) -> Unit) {
-        val uid = destination.ref.workspace.uid
-        account(uid, true, callback) {
+        val submittedAt = now
+        saveTask(destination.ref.workspace.uid, callback) {
             val cid = destination.ref.id.ifEmpty { ensureDefaultCategory() }
             requireActive(cid)
             val task = taskFields(title, description, priority, dueAt, repeatType)
@@ -88,26 +90,31 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
             upsert("tasks", task + mapOf("id" to id, "category_id" to cid, "created_by_uid" to uid,
                 "created_at" to now, "client_updated_at" to now))
             enqueue(cid, "TASK", id, "CREATE", 0, task)
-            editReminder(cid, id, dueAt?.let { due -> reminderMinutes?.let { due - it * 60000 } })
+            val remindAt = dueAt?.let { due -> reminderMinutes?.let { due - it * 60_000L } }
+            writeTaskReminder(cid, id, remindAt, submittedAt)
         }
     }
 
     fun updateTask(task: HomeTask, title: String, description: String, priority: Int,
                    dueAt: Long?, reminderMinutes: Long?, reminderChanged: Boolean, repeatType: String,
                    callback: (Result<Unit>) -> Unit) {
-        val uid = task.workspaceUid
-        account(uid, true, callback) {
+        val submittedAt = now
+        saveTask(task.workspaceUid, callback) {
             val old = editable(task, true)
             val fields = taskFields(title, description, priority, dueAt, repeatType)
             upsert("tasks", old + fields + ("client_updated_at" to maxOf(now, old.long("client_updated_at") + 1)))
             enqueue(task.categoryId, "TASK", task.id, "UPDATE", old.long("revision"), fields)
             if (reminderChanged || dueAt != task.dueAt) {
-                val offset = if (reminderChanged) reminderMinutes?.times(60000)
+                val offset = if (reminderChanged) reminderMinutes?.times(60_000L)
                     else task.remindAt?.let { at -> task.dueAt?.minus(at) }
-                editReminder(task.categoryId, task.id, dueAt?.let { due -> offset?.let { due - it } })
-            }
+                val remindAt = dueAt?.let { due -> offset?.let { due - it } }
+                writeTaskReminder(task.categoryId, task.id, remindAt, submittedAt)
+            } else null
         }
     }
+
+    private fun saveTask(uid: String?, callback: (Result<Unit>) -> Unit, work: AccountWorkspace.() -> Pair<String, Long>?) =
+        account(uid, true, { result -> callback(result.map { Unit }) }, savedReminder = { it }, work = work)
 
     private fun AccountWorkspace.editable(task: HomeTask, requireUnchanged: Boolean): Row {
         requireActive(task.categoryId)
@@ -123,10 +130,12 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
         val uid = task.workspaceUid
         account(uid, true, callback) {
             val row = editable(task, true)
-            val done = row.long("is_done") == 0L
-            upsert("tasks", row + mapOf("is_done" to done, "completed_at" to if (done) now else null, "client_updated_at" to now))
-            enqueue(task.categoryId, "TASK", task.id, "COMPLETE", row.long("revision"), mapOf("is_done" to if (done) 1 else 0))
+            setTaskCompletion(row, row.long("is_done") == 0L)
         }
+    }
+
+    internal fun completeFromReminder(uid: String, taskId: String, callback: (Result<Unit>) -> Unit) {
+        account(uid, true, callback) { completeReminderTask(taskId) }
     }
 
     fun delete(task: HomeTask, callback: (Result<Unit>) -> Unit) {
@@ -138,27 +147,12 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
         }
     }
 
-    private fun AccountWorkspace.editReminder(cid: String, id: String, at: Long?) {
-        val prior = sql.rows("SELECT * FROM task_reminders WHERE task_id=? AND user_uid=?", id, uid).firstOrNull()
-        if (at == null || at <= now) {
-            if (prior != null) {
-                sql.execSQL("DELETE FROM task_reminders WHERE task_id=? AND user_uid=?", arrayOf(id, uid))
-                enqueue(cid, "REMINDER", "$id/$uid", "REMOVE_REMINDER", prior.long("revision"))
-            }
-            return
-        }
-        val fields = mapOf("remind_at" to at, "is_enabled" to 1)
-        upsert("task_reminders", fields + mapOf("task_id" to id, "user_uid" to uid,
-            "client_updated_at" to now, "deleted_at" to null))
-        enqueue(cid, "REMINDER", "$id/$uid", if (prior == null) "CREATE" else "UPDATE", prior?.long("revision") ?: 0, fields)
-    }
-
     fun removeReminders(tasks: List<HomeTask>, callback: (Result<Unit>) -> Unit) {
         val uid = currentUid
         account(uid, true, callback) {
             tasks.filter { it.workspaceUid == uid }.forEach {
                 check(role(it.categoryId) != null)
-                editReminder(it.categoryId, it.id, null)
+                writeTaskReminder(it.categoryId, it.id, null, now)
             }
         }
     }
@@ -314,4 +308,46 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
             instance ?: UnifiedTaskRepository(context.applicationContext).also { instance = it }
         }
     }
+}
+
+internal fun AccountWorkspace.completeReminderTask(taskId: String) {
+    val task = checkNotNull(sql.rows("SELECT * FROM tasks WHERE id=? AND deleted_at IS NULL", taskId).firstOrNull()) {
+        "Công việc không còn tồn tại."
+    }
+    requireActive(task.string("category_id"))
+    if (task.long("is_done") == 0L) setTaskCompletion(task, true)
+}
+
+private fun AccountWorkspace.setTaskCompletion(task: Row, done: Boolean) {
+    val changedAt = System.currentTimeMillis()
+    val fields = mapOf(
+        "is_done" to done,
+        "completed_at" to changedAt.takeIf { done },
+        "client_updated_at" to maxOf(changedAt, task.long("client_updated_at") + 1)
+    )
+    upsert("tasks", task + fields)
+    enqueue(task.string("category_id"), "TASK", task.string("id"), "COMPLETE", task.long("revision"),
+        mapOf("is_done" to if (done) 1 else 0))
+}
+
+internal class ReminderTimeElapsed : IllegalArgumentException()
+
+internal fun AccountWorkspace.writeTaskReminder(cid: String, taskId: String, at: Long?, submittedAt: Long): Pair<String, Long>? {
+    if (at != null && at <= submittedAt) throw ReminderTimeElapsed()
+    val prior = sql.rows("SELECT * FROM task_reminders WHERE task_id=? AND user_uid=?", taskId, uid).firstOrNull()
+    if (at == null) {
+        if (prior != null) {
+            sql.execSQL("DELETE FROM task_reminders WHERE task_id=? AND user_uid=?", arrayOf(taskId, uid))
+            enqueue(cid, "REMINDER", "$taskId/$uid", "REMOVE_REMINDER", prior.long("revision"))
+        }
+        return null
+    }
+    if (prior != null && prior.long("remind_at") == at && prior.long("is_enabled") == 1L && prior["deleted_at"] == null) {
+        return null
+    }
+    val fields = mapOf("remind_at" to at, "is_enabled" to 1)
+    upsert("task_reminders", fields + mapOf("task_id" to taskId, "user_uid" to uid,
+        "client_updated_at" to System.currentTimeMillis(), "deleted_at" to null))
+    enqueue(cid, "REMINDER", "$taskId/$uid", if (prior == null) "CREATE" else "UPDATE", prior?.long("revision") ?: 0, fields)
+    return taskId to at
 }

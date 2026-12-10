@@ -120,8 +120,13 @@ class AddTaskActivity : WorkspaceActivity() {
                         binding.categories.isEnabled = !busy
                         binding.repeats.isEnabled = !busy
                         binding.save.setText(if (busy) R.string.task_editor_saving else R.string.task_editor_save)
-                        binding.error.visibility = if (state == AddTaskViewModel.SaveState.ERROR) View.VISIBLE else View.GONE
-                        if (state == AddTaskViewModel.SaveState.ERROR) binding.error.setText(R.string.task_editor_save_error)
+                        val message = when (state) {
+                            AddTaskViewModel.SaveState.ERROR -> R.string.task_editor_save_error
+                            AddTaskViewModel.SaveState.ELAPSED_REMINDER -> R.string.task_editor_reminder_elapsed
+                            else -> null
+                        }
+                        binding.error.visibility = if (message == null) View.GONE else View.VISIBLE
+                        message?.let { binding.error.setText(it) }
                     }
                 }
             }
