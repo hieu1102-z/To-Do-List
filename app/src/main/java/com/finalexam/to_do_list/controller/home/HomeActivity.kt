@@ -81,7 +81,7 @@ open class HomeActivity : WorkspaceActivity() {
     private var categoryFormOpen = false
     private var profileEditorOpen = false
     private var trashRefresh: TrashRefresh? = null
-    private var notificationPageOpen = false
+    private var reminderRefresh: (() -> Unit)? = null
     private var searchPageOpen = false
     private var returnFromNotification: (() -> Unit)? = null
     private var searchRefresh: (() -> Unit)? = null
@@ -208,7 +208,7 @@ open class HomeActivity : WorkspaceActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
-                    notificationPageOpen -> { notificationPageOpen = false; returnFromNotification?.invoke() ?: showHomeScreen() }
+                    reminderRefresh != null -> closeNotificationPage()
                     searchPageOpen -> { searchPageOpen = false; showHomeScreen() }
                     profileEditorOpen -> { profileEditorOpen = false; showPersonalScreen() }
                     trashRefresh != null -> showPersonalScreen()
@@ -325,6 +325,7 @@ open class HomeActivity : WorkspaceActivity() {
         tasks = content.tasks
         taskDetailDialog?.refresh(tasks)
         updateCategoryOptions(content.categories)
+        reminderRefresh?.invoke()
     }
 
     private fun updateCategoryOptions(options: List<WorkspaceCategory>) {
@@ -931,7 +932,22 @@ open class HomeActivity : WorkspaceActivity() {
     private fun showScreenWithNavigation(root: LinearLayout, selected: Int, includeTopInset: Boolean = false) {
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setBackgroundColor(Color.WHITE); setPadding(0, dp(8), 0, dp(8)) }
         listOf("Trang chủ" to R.drawable.ic_home, "Lịch" to R.drawable.ic_calendar, "Danh mục" to R.drawable.ic_grid, "Cá nhân" to R.drawable.ic_person).forEachIndexed { index, pair ->
-            val item = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; isClickable = true; isFocusable = true; setOnClickListener { notificationPageOpen = false; returnFromNotification = null; when(index) { 0 -> showHomeScreen(); 1 -> selectCalendarDate(); 2 -> selectCategory(); 3 -> showPersonalScreen() } } }
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    reminderRefresh = null
+                    returnFromNotification = null
+                    when (index) {
+                        0 -> showHomeScreen()
+                        1 -> selectCalendarDate()
+                        2 -> selectCategory()
+                        3 -> showPersonalScreen()
+                    }
+                }
+            }
             item.addView(ImageView(this).apply { setImageResource(pair.second); imageTintList = ColorStateList.valueOf(if(index == selected) brand else muted) }, LinearLayout.LayoutParams(dp(22), dp(22)))
             item.addView(label(pair.first, 10f, if(index == selected) brand else muted).apply { gravity = Gravity.CENTER; setPadding(0, dp(5), 0, 0) })
             bar.addView(item, LinearLayout.LayoutParams(0, dp(56), 1f))
@@ -1034,8 +1050,14 @@ open class HomeActivity : WorkspaceActivity() {
         showNotificationScreen()
     }
 
+    private fun closeNotificationPage() {
+        val onBack = returnFromNotification
+        reminderRefresh = null
+        returnFromNotification = null
+        if (onBack != null) onBack() else showHomeScreen()
+    }
+
     private fun showNotificationScreen() {
-        notificationPageOpen = true
         val bg = Color.rgb(246, 247, 251)
         val white = Color.WHITE
         val ink = Color.rgb(27, 31, 59)
@@ -1048,7 +1070,6 @@ open class HomeActivity : WorkspaceActivity() {
         var selectionMode = false
         val selectedReminderIds = mutableSetOf<String>()
         var visibleReminderIds = emptySet<String>()
-        var refreshReminder: (() -> Unit)? = null
         var confirmDeleteReminders: ((Set<String>, String) -> Unit)? = null
 
         fun text(
@@ -1081,7 +1102,7 @@ open class HomeActivity : WorkspaceActivity() {
             setTextColor(ink)
             gravity = Gravity.CENTER
             setPadding(0, 0, dp(12), dp(4))
-            setOnClickListener { notificationPageOpen = false; returnFromNotification?.invoke() ?: showHomeScreen() }
+            setOnClickListener { closeNotificationPage() }
         }
 
         header.addView(back, LinearLayout.LayoutParams(dp(42), dp(48)))
@@ -1093,7 +1114,7 @@ open class HomeActivity : WorkspaceActivity() {
             setOnClickListener {
                 selectionMode = !selectionMode
                 if (!selectionMode) selectedReminderIds.clear()
-                refreshReminder?.invoke()
+                reminderRefresh?.invoke()
             }
         }
         val deleteAllAction = text("Xóa tất cả", 14f, red, true).apply {
@@ -1170,7 +1191,7 @@ open class HomeActivity : WorkspaceActivity() {
 
         fun toggleReminderSelection(taskId: String) {
             if (!selectedReminderIds.add(taskId)) selectedReminderIds.remove(taskId)
-            refreshReminder?.invoke()
+            reminderRefresh?.invoke()
         }
 
         confirmDeleteReminders = { ids, message ->
@@ -1187,7 +1208,7 @@ open class HomeActivity : WorkspaceActivity() {
                                 selectedReminderIds.removeAll(ids)
                                 selectionMode = false
                                 refreshTasks()
-                                refreshReminder?.invoke()
+                                reminderRefresh?.invoke()
                             }.onFailure { toast("Không thể hủy một số lịch nhắc.") }
                         }
                     }
@@ -1210,7 +1231,7 @@ open class HomeActivity : WorkspaceActivity() {
                 setOnLongClickListener {
                     selectionMode = true
                     selectedReminderIds.add(task.reminderKey())
-                    refreshReminder?.invoke()
+                    reminderRefresh?.invoke()
                     true
                 }
                 if (task.reminderKey() in selectedReminderIds) background = rounded(Color.rgb(235, 239, 255), 20, brand)
@@ -1254,7 +1275,7 @@ open class HomeActivity : WorkspaceActivity() {
                             )
 
                             render()
-                            refreshReminder?.invoke()
+                            reminderRefresh?.invoke()
                         }
                     }
                 }
@@ -1439,11 +1460,7 @@ open class HomeActivity : WorkspaceActivity() {
             }
         }
 
-        // Gán hàm cập nhật danh sách
-        refreshReminder = {
-            buildReminderContent()
-        }
-
+        reminderRefresh = ::buildReminderContent
         buildReminderContent()
 
         showScreenWithNavigation(root, selectedNavigation, includeTopInset = true)
