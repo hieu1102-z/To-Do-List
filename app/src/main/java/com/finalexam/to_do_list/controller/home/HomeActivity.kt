@@ -662,10 +662,24 @@ open class HomeActivity : WorkspaceActivity() {
         }
         val monthTitle = label("", 21f, ink, true)
         monthRow.addView(monthTitle, LinearLayout.LayoutParams(0, -2, 1f))
-        val previousMonth = TextView(this).apply { text = "‹"; textSize = 30f; gravity = Gravity.CENTER; setTextColor(muted) }
-        val nextMonth = TextView(this).apply { text = "›"; textSize = 30f; gravity = Gravity.CENTER; setTextColor(muted) }
-        monthRow.addView(previousMonth, LinearLayout.LayoutParams(dp(42), dp(42)))
-        monthRow.addView(nextMonth, LinearLayout.LayoutParams(dp(42), dp(42)))
+        val previousWeek = TextView(this).apply {
+            text = "‹"
+            textSize = 30f
+            gravity = Gravity.CENTER
+            setTextColor(muted)
+            contentDescription = "Tuần trước"
+            isFocusable = true
+        }
+        val nextWeek = TextView(this).apply {
+            text = "›"
+            textSize = 30f
+            gravity = Gravity.CENTER
+            setTextColor(muted)
+            contentDescription = "Tuần sau"
+            isFocusable = true
+        }
+        monthRow.addView(previousWeek, LinearLayout.LayoutParams(dp(42), dp(42)))
+        monthRow.addView(nextWeek, LinearLayout.LayoutParams(dp(42), dp(42)))
         content.addView(monthRow)
 
         val weekStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
@@ -753,8 +767,14 @@ open class HomeActivity : WorkspaceActivity() {
                 }
             }
         }
-        previousMonth.setOnClickListener { selectedDate = (selectedDate ?: LocalDate.now(zone)).minusMonths(1); renderCalendar() }
-        nextMonth.setOnClickListener { selectedDate = (selectedDate ?: LocalDate.now(zone)).plusMonths(1); renderCalendar() }
+        previousWeek.setOnClickListener {
+            selectedDate = (selectedDate ?: LocalDate.now(zone)).minusWeeks(1)
+            renderCalendar()
+        }
+        nextWeek.setOnClickListener {
+            selectedDate = (selectedDate ?: LocalDate.now(zone)).plusWeeks(1)
+            renderCalendar()
+        }
         calendarRefresh = { renderCalendar() }
         renderCalendar()
         showScreenWithNavigation(root, 1)
