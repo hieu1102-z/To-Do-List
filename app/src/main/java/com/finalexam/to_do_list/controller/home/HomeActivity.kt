@@ -1301,8 +1301,7 @@ open class HomeActivity : WorkspaceActivity() {
             val target = category
             if (target != null && !requireCategoryAccess(target.id)) return
             if (target != null && !categoryWritable) return
-            startActivity(Intent(this, AddTaskActivity::class.java).apply {
-            })
+            startActivity(AddTaskActivity.createIntent(this, target))
             return
         }
         if (!requireCategoryAccess(task.categoryId, task.isCategoryShared) || !task.canEdit) return

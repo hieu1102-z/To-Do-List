@@ -3,6 +3,8 @@ package com.finalexam.to_do_list.controller.home
 import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -30,6 +32,19 @@ import java.time.format.DateTimeFormatter
 import java.util.Calendar
 
 class AddTaskActivity : WorkspaceActivity() {
+    companion object {
+        private const val EXTRA_CATEGORY_ID = "categoryId"
+        private const val EXTRA_CATEGORY_UID = "categoryUid"
+
+        internal fun createIntent(context: Context, category: CategoryRef?): Intent =
+            Intent(context, AddTaskActivity::class.java).apply {
+                if (category != null) {
+                    putExtra(EXTRA_CATEGORY_ID, category.id)
+                    putExtra(EXTRA_CATEGORY_UID, category.workspace.uid)
+                }
+            }
+    }
+
     private lateinit var binding: ActivityAddTaskBinding
     private lateinit var model: AddTaskViewModel
     private var dueAt: Long = TaskDefaults.nextMidnight()
@@ -54,7 +69,11 @@ class AddTaskActivity : WorkspaceActivity() {
         repository = UnifiedTaskRepository.get(this)
         val current = AccountSession.current(this) ?: run { openEntrance(); return }
         session = current
-        categoryToRestore = savedInstanceState?.takeIf { it.getString("categoryUid") == current.uid }?.getString("category")
+        categoryToRestore = if (savedInstanceState != null) {
+            savedInstanceState.takeIf { it.getString("categoryUid") == current.uid }?.getString("category")
+        } else {
+            intent.takeIf { it.getStringExtra(EXTRA_CATEGORY_UID) == current.uid }?.getStringExtra(EXTRA_CATEGORY_ID)
+        }
         val blank = WorkspaceCategory(CategoryRef(WorkspaceRef(current.uid), ""), "", "OWNER")
         category = blank
         categoryNames = listOf(category)
