@@ -32,7 +32,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
@@ -142,6 +144,9 @@ object WorkspaceSync {
         }
     }
 
+    internal fun invitationRefreshes(context: Context, session: AccountSession): Flow<Long> =
+        getCoordinator(context.applicationContext, session)?.invitationRefreshes ?: flowOf(0L)
+
     private fun getCoordinator(context: Context, session: AccountSession): Coordinator? {
         if (!configured || AccountSession.current(context) !== session) return null
         coordinator?.takeIf { it.session === session }?.let { return it }
@@ -216,6 +221,7 @@ object WorkspaceSync {
         val session: AccountSession,
         private val firebase: FirebaseApp
     ) {
+        val invitationRefreshes = MutableStateFlow(0L)
         private val connectivity = context.getSystemService(ConnectivityManager::class.java)
         private var foreground = false
         private var currentNetwork: Network? = null
@@ -323,6 +329,7 @@ object WorkspaceSync {
             if (value) {
                 WorkspaceTiming.record("network_validated")
                 submit(WorkspaceSyncDemand(discover = true, reconnected = true))
+                invitationRefreshes.value++
             } else {
                 timer?.cancel()
                 timer = null
@@ -431,6 +438,7 @@ object WorkspaceSync {
                     }
                     val cid = path.takeIf { it.startsWith("categories/") }?.substringAfter('/')
                     val demand = if (cid == null) {
+                        if (error == null) invitationRefreshes.value++
                         WorkspaceSyncDemand(discover = true)
                     } else {
                         val seq = snapshot?.getLong("server_seq")

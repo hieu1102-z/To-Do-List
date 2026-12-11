@@ -30,9 +30,17 @@ import com.finalexam.to_do_list.model.repository.businessCode
 import com.finalexam.to_do_list.model.repository.long
 import com.finalexam.to_do_list.model.repository.string
 import com.finalexam.to_do_list.model.repository.uuid
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.transform
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlin.coroutines.resume
 
 internal class SharingDialogs(
     private val activity: HomeActivity,
@@ -323,20 +331,38 @@ internal class SharingDialogs(
                 })
             return
         }
-        repository.online({ result ->
-            if (!active) return@online
-            result.fold({ rows ->
-                val actions = rows.map { row ->
-                    val title = row.string("category_name") + " · " + roleLabel(row.string("offered_role")) +
-                        " · " + inviteStatus(row.string("status"))
-                    title to { if (active) invitation(row) }
+        val session = AccountSession.current(activity) ?: return
+        fun isCurrent() = active && AccountSession.current(activity) === session
+
+        val retry = MutableStateFlow(0L)
+        val updates = WorkspaceSync.invitationRefreshes(activity, session)
+            .combine(retry) { _, _ -> Unit }
+            .conflate()
+            .transform {
+                if (!isCurrent()) return@transform
+                val result = suspendCancellableCoroutine<Result<List<Row>>> { continuation ->
+                    repository.online({ continuation.resume(it) }, scheduleSync = false) { it.pages("INBOX") }
                 }
-                choices("Lời mời danh mục", actions)
-            }, ::error)
-        }) { it.pages("INBOX") }
+                if (isCurrent()) emit(result)
+            }
+            .distinctUntilChanged()
+            .map { result ->
+                result.map { rows ->
+                    val ordered = rows.sortedWith(compareByDescending<Row> { it.string("status") == "PENDING" }
+                        .thenByDescending { it.long("created_at") })
+                    ordered.map { row ->
+                        val title = row.string("category_name") + " · " + roleLabel(row.string("offered_role")) +
+                            " · " + inviteStatus(row.string("status"))
+                        title to { if (isCurrent()) invitation(row, session) }
+                    }
+                }
+            }
+        dialogs.liveChoices("Lời mời danh mục", activity.getString(R.string.category_invitations_loading),
+            updates, retry = { retry.value++ }, failureMessage = { reason(it.businessCode()) })
     }
 
-    private fun invitation(row: Row) {
+    private fun invitation(row: Row, session: AccountSession) {
+        fun isCurrent() = active && AccountSession.current(activity) === session
         val fields = mapOf("invitation_id" to row["id"], "category_id" to row["category_id"], "base_revision" to row["revision"])
         val end = Instant.ofEpochMilli(row.long("expires_at")).atZone(ZoneId.systemDefault())
             .format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"))
@@ -348,9 +374,12 @@ internal class SharingDialogs(
         } else {
             dialogs.show(title, message,
                 primary = Action("Chấp nhận") {
-                    command("ACCEPT", fields, "Đã tham gia danh mục. Danh mục sẽ xuất hiện sau khi đồng bộ.") {}
+                    if (isCurrent()) command("ACCEPT", fields,
+                        "Đã tham gia danh mục. Danh mục sẽ xuất hiện sau khi đồng bộ.") {}
                 },
-                secondary = Action("Từ chối", Tone.DESTRUCTIVE) { command("DECLINE", fields) { invitations() } },
+                secondary = Action("Từ chối", Tone.DESTRUCTIVE) {
+                    if (isCurrent()) command("DECLINE", fields) { if (isCurrent()) invitations() }
+                },
                 extra = Action("Đóng", Tone.NEUTRAL) {})
         }
     }

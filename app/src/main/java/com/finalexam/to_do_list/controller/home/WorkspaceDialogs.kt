@@ -22,10 +22,16 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.core.view.isVisible
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.finalexam.to_do_list.R
 import com.finalexam.to_do_list.databinding.DialogWorkspaceBinding
 import com.finalexam.to_do_list.databinding.ViewSyncConflictCardBinding
 import com.finalexam.to_do_list.databinding.ViewWorkspaceNoticeBinding
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 
 internal class WorkspaceDialogs(private val activity: ComponentActivity) {
     enum class Tone { NEUTRAL, PRIMARY, DESTRUCTIVE }
@@ -122,16 +128,55 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
         val message = activity.getString(R.string.workspace_dialog_empty).takeIf { options.isEmpty() }
         panel(title, message) { dialog, binding ->
             binding.secondary.bind(Action(closeLabel, Tone.NEUTRAL) {}, dialog)
-            options.forEachIndexed { index, (label, select) ->
-                val button = Button(activity).apply {
-                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                    setPadding(dp(14), dp(8), dp(14), dp(8))
-                    bind(Action(label, Tone.NEUTRAL, select), dialog)
+            binding.addChoices(options, dialog)
+        }
+    }
+
+    fun liveChoices(
+        title: String,
+        loading: String,
+        updates: Flow<Result<List<Pair<String, () -> Unit>>>>,
+        retry: () -> Unit,
+        failureMessage: (Throwable) -> String
+    ) = panel(title, loading) { dialog, binding ->
+        binding.secondary.bind(Action(closeLabel, Tone.NEUTRAL) {}, dialog)
+        binding.primary.style(activity.getString(R.string.workspace_dialog_retry), Tone.NEUTRAL)
+        binding.primary.isVisible = false
+        binding.primary.setOnClickListener { retry() }
+        binding.message.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+
+        val collection = activity.lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                updates.collect { result ->
+                    if (!dialog.isShowing) return@collect
+                    result.fold({ options ->
+                        binding.options.removeAllViews()
+                        binding.addChoices(options, dialog)
+                        binding.message.setText(R.string.workspace_dialog_empty)
+                        binding.message.isVisible = options.isEmpty()
+                        binding.primary.isVisible = false
+                    }, { error ->
+                        binding.message.text = failureMessage(error)
+                        binding.message.isVisible = true
+                        binding.primary.isVisible = true
+                    })
                 }
-                binding.options.addView(button, LinearLayout.LayoutParams(-1, -2).apply {
-                    if (index > 0) topMargin = dp(8)
-                })
             }
+        }
+        dialog.setOnDismissListener { collection.cancel() }
+        binding.root.post { if (dialog.isShowing) collection.start() else collection.cancel() }
+    }
+
+    private fun DialogWorkspaceBinding.addChoices(choices: List<Pair<String, () -> Unit>>, dialog: AlertDialog) {
+        choices.forEachIndexed { index, (label, select) ->
+            val button = Button(activity).apply {
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                bind(Action(label, Tone.NEUTRAL, select), dialog)
+            }
+            options.addView(button, LinearLayout.LayoutParams(-1, -2).apply {
+                if (index > 0) topMargin = dp(8)
+            })
         }
     }
 
