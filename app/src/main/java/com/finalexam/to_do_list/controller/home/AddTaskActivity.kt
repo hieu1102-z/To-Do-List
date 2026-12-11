@@ -12,10 +12,12 @@ import android.os.Bundle
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import androidx.activity.OnBackPressedCallback
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
@@ -300,9 +302,16 @@ class AddTaskActivity : WorkspaceActivity() {
             }
             isSelected = selected; isFocusable = true
             accessibilityDelegate = object : View.AccessibilityDelegate() {
-                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                     super.onInitializeAccessibilityNodeInfo(host, info)
-                    info.className = "android.widget.RadioButton"; info.isCheckable = true; info.isChecked = selected
+                    info.className = "android.widget.RadioButton"
+                    info.isCheckable = true
+                    val checkedState = if (selected) {
+                        AccessibilityNodeInfoCompat.CHECKED_STATE_TRUE
+                    } else {
+                        AccessibilityNodeInfoCompat.CHECKED_STATE_FALSE
+                    }
+                    AccessibilityNodeInfoCompat.wrap(info).setChecked(checkedState)
                 }
             }
             setOnClickListener { if (!saving()) onClick() }

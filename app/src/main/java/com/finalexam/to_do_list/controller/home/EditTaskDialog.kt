@@ -168,14 +168,16 @@ internal object EditTaskDialog {
         dialog.setOnShowListener {
             val display = activity.resources.displayMetrics
             val width = minOf(display.widthPixels - dp(48), dp(560))
-            form.content.layoutParams = (form.content.layoutParams as LinearLayout.LayoutParams).apply { weight = 0f; height = -2 }
+            form.content.layoutParams = form.content.layoutParams.apply { height = ViewGroup.LayoutParams.WRAP_CONTENT }
             form.content.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
             form.content.layoutParams = form.content.layoutParams.apply {
                 height = minOf(form.content.measuredHeight, (display.heightPixels * 0.5f).toInt())
             }
-            dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-            dialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+            dialog.window?.apply {
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+                resizeForKeyboard()
+            }
         }
         renderDate(); renderPriorities(); dialog.show()
         return dialog
