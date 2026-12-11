@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit.SECONDS
 import org.robolectric.util.ReflectionHelpers
 
 /** Installs cached credentials without Firebase and keeps the production Room and Activity paths. */
-internal class NotificationJvmAccount : Closeable {
+internal class NotificationJvmAccount(emailVerified: Boolean = true) : Closeable {
     val context: Application = ApplicationProvider.getApplicationContext()
     val uid = uuid()
     private val worker = Executors.newSingleThreadExecutor()
@@ -34,7 +34,9 @@ internal class NotificationJvmAccount : Closeable {
     private val taskWorker: ExecutorService
 
     init {
-        val gateway = RegistrationGateway().apply { currentUser = AuthUser(uid, "$uid@example.test", "Test user", true) }
+        val gateway = RegistrationGateway().apply {
+            currentUser = AuthUser(uid, "$uid@example.test", "Test user", emailVerified)
+        }
         val auth = AuthRepository(gateway, AccountProfileStore {}, Executor { it.run() }, { it() })
         ReflectionHelpers.setStaticField(AuthRepository::class.java, "instance", auth)
         ReflectionHelpers.setStaticField(UnifiedTaskRepository::class.java, "instance", null)
