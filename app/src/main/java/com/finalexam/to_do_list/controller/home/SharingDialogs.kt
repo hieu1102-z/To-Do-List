@@ -420,6 +420,7 @@ internal class SharingDialogs(
     private fun invitation(row: Row, session: AccountSession) {
         fun isCurrent() = active && AccountSession.current(activity) === session
         if (!isCurrent() || !requireVerified()) return
+        val invitationId = row.string("id")
         val fields = mapOf("invitation_id" to row["id"], "category_id" to row["category_id"], "base_revision" to row["revision"])
         val end = Instant.ofEpochMilli(row.long("expires_at")).atZone(ZoneId.systemDefault())
             .format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"))
@@ -433,13 +434,13 @@ internal class SharingDialogs(
                 primary = Action("Chấp nhận") {
                     if (isCurrent()) command("ACCEPT", fields,
                         "Đã tham gia danh mục. Danh mục sẽ xuất hiện sau khi đồng bộ.") {
-                        if (isCurrent()) WorkspaceSync.refreshInvitationNotifications(activity, session)
+                        if (isCurrent()) WorkspaceSync.invitationResolved(activity, session, invitationId)
                     }
                 },
                 secondary = Action("Từ chối", Tone.DESTRUCTIVE) {
                     if (isCurrent()) command("DECLINE", fields) {
                         if (isCurrent()) {
-                            WorkspaceSync.refreshInvitationNotifications(activity, session)
+                            WorkspaceSync.invitationResolved(activity, session, invitationId)
                             invitations()
                         }
                     }

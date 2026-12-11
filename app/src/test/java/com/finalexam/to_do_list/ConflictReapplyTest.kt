@@ -13,6 +13,7 @@ import com.finalexam.to_do_list.model.repository.long
 import com.finalexam.to_do_list.model.repository.reapplyRejectedChange
 import com.finalexam.to_do_list.model.repository.rows
 import com.finalexam.to_do_list.model.repository.string
+import com.finalexam.to_do_list.model.repository.syncConflictCount
 import com.finalexam.to_do_list.model.repository.syncConflictRows
 import com.finalexam.to_do_list.model.repository.uuid
 import org.junit.Assert.assertEquals
@@ -37,6 +38,7 @@ class ConflictReapplyTest {
 
     @Test fun reappliesOnlyTitle() = withConflict { conflict ->
         val current = task(conflict.taskId)
+        assertEquals(1, syncConflictCount())
         assertTrue("title" in (syncConflictRows().single()["reapply_fields"] as Set<*>))
 
         reapplyRejectedChange(conflict.operationId, 2, setOf("title"))
@@ -53,7 +55,20 @@ class ConflictReapplyTest {
         assertEquals("Bản nháp A", updated["title"])
         assertEquals(current["due_at"], updated["due_at"])
         assertEquals(current["priority"], updated["priority"])
+        assertEquals(0, syncConflictCount())
         assertTrue(syncConflictRows().isEmpty())
+    }
+
+    @Test fun hidesConflictsFromLockedCategories() = withConflict { conflict ->
+        val categoryId = conflict.snapshot.category.string("id")
+        assertEquals(1, syncConflictCount())
+
+        assertTrue(markCategoryLocked(categoryId))
+        assertEquals(0, syncConflictCount())
+        assertTrue(syncConflictRows().isEmpty())
+
+        assertTrue(clearCategoryLock(categoryId))
+        assertEquals(1, syncConflictCount())
     }
 
     @Test fun staleViewKeepsDraft() = withConflict { conflict ->

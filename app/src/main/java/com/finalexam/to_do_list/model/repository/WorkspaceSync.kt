@@ -106,6 +106,17 @@ internal fun Any?.asRow(): Row {
     return map.entries.associate { (key, value) -> (key as String) to value }
 }
 internal fun Row.rowList(key: String): List<Row> = (get(key) as? List<*>)?.map { it.asRow() }.orEmpty()
+
+internal fun pendingInboxExpiries(rows: List<Row>, now: Long): Map<String, Long> = buildMap {
+    rows.forEach { row ->
+        val id = row["id"] as? String
+        val expiresAt = row.long("expires_at")
+        if (!id.isNullOrBlank() && row["status"] == "PENDING" && expiresAt > now) {
+            put(id, expiresAt)
+        }
+    }
+}
+
 object WorkspaceSync {
     internal val configured get() = WorkspaceApiConfig.configured
     private val network = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
@@ -181,6 +192,14 @@ object WorkspaceSync {
 
     internal fun invitationRefreshes(context: Context, session: AccountSession): Flow<Long> =
         getCoordinator(context.applicationContext, session)?.invitationRefreshes ?: flowOf(0L)
+
+    internal fun pendingInvitationExpiries(context: Context, session: AccountSession): Flow<Map<String, Long>> =
+        getCoordinator(context.applicationContext, session)?.pendingInvitations ?: flowOf(emptyMap())
+
+    internal fun invitationResolved(context: Context, session: AccountSession, invitationId: String) {
+        val appContext = context.applicationContext
+        scope.launch { getCoordinator(appContext, session)?.invitationResolved(invitationId) }
+    }
 
     internal fun refreshInvitationNotifications(context: Context, session: AccountSession) {
         val appContext = context.applicationContext
@@ -266,6 +285,8 @@ object WorkspaceSync {
         private val firebase: FirebaseApp
     ) {
         val invitationRefreshes = MutableStateFlow(0L)
+        val pendingInvitations = MutableStateFlow<Map<String, Long>>(emptyMap())
+        private var invitationGeneration = 0L
         private val auth = FirebaseAuth.getInstance(firebase)
         private val connectivity = context.getSystemService(ConnectivityManager::class.java)
         private var verification: Boolean? = null
@@ -315,7 +336,10 @@ object WorkspaceSync {
             if (!forceRefresh && previous == verified) return
             verification = verified
             verificationGeneration++
-            if (!verified) AccountInvitationAlerts.reconcile(context, session, emptyList())
+            if (!verified) {
+                pendingInvitations.value = emptyMap()
+                AccountInvitationAlerts.reconcile(context, session, emptySet())
+            }
             changed()
             invitationRefreshes.value++
             resetWatches()
@@ -394,6 +418,7 @@ object WorkspaceSync {
 
         fun close() {
             closed = true
+            pendingInvitations.value = emptyMap()
             auth.removeIdTokenListener(verificationListener)
             leaveForeground()
             runner?.cancel()
@@ -427,6 +452,12 @@ object WorkspaceSync {
 
         fun removeWaiter(waiter: CompletableDeferred<Long?>) { waiters.remove(waiter) }
 
+        fun invitationResolved(invitationId: String) {
+            invitationGeneration++
+            pendingInvitations.value = pendingInvitations.value - invitationId
+            submit(WorkspaceSyncDemand(refreshInvitations = true))
+        }
+
         private fun runPending() {
             if (runner != null || closed || !active() || !inbox.hasPending) return
             if (waiters.isEmpty() && !(foreground && validated)) return
@@ -439,7 +470,7 @@ object WorkspaceSync {
             runner = scope.launch {
                 try {
                     nextAt = coroutineScope {
-                        if (demand.refreshInvitations) launch { checkInvitationNotifications() }
+                        if (demand.refreshInvitations) launch { refreshInvitationInbox() }
                         withContext(Dispatchers.IO) { pass.run(demand) }
                     }
                 } catch (error: CancellationException) {
@@ -461,24 +492,30 @@ object WorkspaceSync {
             }
         }
 
-        private suspend fun checkInvitationNotifications() {
+        private suspend fun refreshInvitationInbox() {
             if (!active() || !internetAvailable() || !emailVerified()) return
-            val generation = verificationGeneration
+            val verificationAtStart = verificationGeneration
+            val invitationsAtStart = invitationGeneration
+            fun isCurrent() = !closed && active() && verificationAtStart == verificationGeneration &&
+                invitationsAtStart == invitationGeneration
             val rows = try {
                 withContext(Dispatchers.IO) { remote.pages("INBOX") }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 if (active()) {
-                    if (error.businessCode() == "EMAIL_NOT_VERIFIED" && generation == verificationGeneration) {
-                        AccountInvitationAlerts.reconcile(context, session, emptyList())
+                    if (error.businessCode() == "EMAIL_NOT_VERIFIED" && isCurrent()) {
+                        pendingInvitations.value = emptyMap()
+                        AccountInvitationAlerts.reconcile(context, session, emptySet())
                     }
                     WorkspaceTiming.record("invitation_check_failed", code = error.businessCode())
                 }
                 return
             }
-            if (active() && emailVerified() && generation == verificationGeneration) {
-                AccountInvitationAlerts.reconcile(context, session, rows)
+            if (isCurrent() && emailVerified()) {
+                val pending = pendingInboxExpiries(rows, System.currentTimeMillis())
+                pendingInvitations.value = pending
+                AccountInvitationAlerts.reconcile(context, session, pending.keys)
             }
         }
 

@@ -347,6 +347,9 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
     internal fun conflicts(callback: (Result<List<Row>>) -> Unit) =
         account(currentUid, callback = callback) { syncConflictRows() }
 
+    internal fun conflictCount(callback: (Result<Int>) -> Unit) =
+        account(currentUid, callback = callback) { syncConflictCount() }
+
     internal fun reapplyConflict(operationId: String, expectedRevision: Long, fields: Set<String>, callback: (Result<Unit>) -> Unit) =
         account(currentUid, true, callback) { reapplyRejectedChange(operationId, expectedRevision, fields) }
 

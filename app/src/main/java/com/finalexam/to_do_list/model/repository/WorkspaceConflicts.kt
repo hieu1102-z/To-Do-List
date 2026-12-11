@@ -11,15 +11,21 @@ private val editableFields = mapOf(
 
 private data class SavedConflict(val kind: String, val draft: Row?, val current: Row?, val fields: Set<String>)
 
-internal fun AccountWorkspace.syncConflictRows(): List<Row> {
-    val queue = commands()
+private fun AccountWorkspace.visibleConflictCommands(queue: List<Row>): List<Row> {
     val locked = lockedCategoryIds()
     val verified = emailVerified
-    val categoryLabels = mutableMapOf<String, String?>()
     return queue.filter {
         it["status"] == "REJECTED" && it.string("category_id") !in locked &&
             (verified || it["entity_type"] != "PARTICIPANT")
-    }.map { command ->
+    }
+}
+
+internal fun AccountWorkspace.syncConflictCount(): Int = visibleConflictCommands(commands()).size
+
+internal fun AccountWorkspace.syncConflictRows(): List<Row> {
+    val queue = commands()
+    val categoryLabels = mutableMapOf<String, String?>()
+    return visibleConflictCommands(queue).map { command ->
         val conflict = conflict(command, queue)
         val cid = command.string("category_id")
         val displayContext = if (conflict.kind == "RESTORE") command.restoreDisplayContext() else null

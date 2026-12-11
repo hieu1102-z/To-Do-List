@@ -2,21 +2,13 @@ package com.finalexam.to_do_list.notification
 
 import android.content.Context
 import com.finalexam.to_do_list.model.repository.AccountSession
-import com.finalexam.to_do_list.model.repository.Row
-import com.finalexam.to_do_list.model.repository.long
-import com.finalexam.to_do_list.model.repository.string
 
 internal object AccountInvitationAlerts {
     private fun prefs(context: Context) = context.getSharedPreferences("invitation_alerts", Context.MODE_PRIVATE)
 
     @Synchronized
-    fun reconcile(context: Context, session: AccountSession, rows: List<Row>, now: Long = System.currentTimeMillis()) {
+    fun reconcile(context: Context, session: AccountSession, pending: Set<String>) {
         if (AccountSession.current(context) !== session) return
-        val pending = rows.asSequence()
-            .filter { it.string("status") == "PENDING" && it.long("expires_at") > now }
-            .map { it.string("id") }
-            .filter(String::isNotBlank)
-            .toSet()
         val preferences = prefs(context)
         val notified = preferences.getStringSet(session.uid, emptySet()).orEmpty()
         val stillPending = notified.intersect(pending)

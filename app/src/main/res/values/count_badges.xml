@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="personalNavigation" type="id" />
+    <item name="personalNavigationBadge" type="id" />
+    <item name="personalReminderBadge" type="id" />
+    <item name="personalInvitationBadge" type="id" />
+    <item name="personalConflictBadge" type="id" />
+
+    <string name="badge_count">%1$d</string>
+    <string name="badge_overflow">99+</string>
+    <string name="badge_personal_total">%1$d mục đang chờ</string>
+    <string name="badge_unseen_reminders">%1$d nhắc nhở chưa xem</string>
+    <string name="badge_pending_invitations">%1$d lời mời chờ phản hồi</string>
+    <string name="badge_sync_conflicts">%1$d vấn đề đồng bộ chưa xử lý</string>
+
+    <style name="CountBadge">
+        <item name="android:background">@drawable/notification_badge</item>
+        <item name="android:gravity">center</item>
+        <item name="android:importantForAccessibility">no</item>
+        <item name="android:includeFontPadding">false</item>
+        <item name="android:minHeight">18dp</item>
+        <item name="android:minWidth">18dp</item>
+        <item name="android:paddingStart">4dp</item>
+        <item name="android:paddingEnd">4dp</item>
+        <item name="android:singleLine">true</item>
+        <item name="android:textColor">#FFFFFF</item>
+        <item name="android:textSize">10sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:visibility">gone</item>
+    </style>
+</resources>

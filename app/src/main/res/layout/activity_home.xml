@@ -20,15 +20,12 @@
                 android:src="@drawable/ic_bell"
                 android:contentDescription="Việc sắp đến hạn" />
 
-            <View
+            <TextView
                 android:id="@+id/notificationBadge"
-                android:layout_width="9dp"
-                android:layout_height="9dp"
-                android:layout_gravity="top|end"
-                android:layout_marginTop="8dp"
-                android:layout_marginEnd="8dp"
-                android:background="@drawable/notification_badge"
-                android:visibility="gone" />
+                style="@style/CountBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|end" />
 
         </FrameLayout>
     </LinearLayout>
