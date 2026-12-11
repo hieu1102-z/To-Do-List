@@ -90,10 +90,21 @@ internal object TaskDetailDialog {
         binding.reminder.text = TaskDetailText.reminder(task)
         binding.category.text = task.category
         binding.categoryRow.isVisible = task.category.isNotBlank()
-        val showParticipant = binding.categoryRow.isVisible && task.isCategoryShared
-        binding.participantRow.isVisible = showParticipant
-        binding.participant.text = task.participantNames?.takeIf { it.isNotBlank() }
-            ?: activity.getString(R.string.task_detail_no_participant)
+        fun renderParticipants() {
+            val shared = task.category.isNotBlank() && task.isCategoryShared
+            binding.participantRow.isVisible = shared
+            binding.participant.text = task.participantNames?.takeIf { it.isNotBlank() }
+                ?: activity.getString(R.string.task_detail_no_participant)
+            binding.participantAction.isVisible = shared && task.canEdit && task.workspaceUid != null
+            val joined = task.isCurrentUserParticipant
+            binding.participantAction.setImageResource(
+                if (joined) R.drawable.ic_task_participant_remove else R.drawable.ic_category_members_add
+            )
+            binding.participantAction.contentDescription = activity.getString(
+                if (joined) R.string.task_detail_participant_withdraw else R.string.task_detail_participant_join
+            )
+        }
+        renderParticipants()
         binding.description.text = task.description.takeIf { it.isNotBlank() }
             ?: activity.getString(R.string.task_detail_no_description)
 
@@ -203,16 +214,21 @@ internal object TaskDetailDialog {
             binding.delete.visibility = View.GONE
             binding.addSubtask.visibility = View.GONE
             binding.complete.visibility = View.GONE
-        } else if (showParticipant && task.workspaceUid != null) {
-            binding.participant.setOnClickListener {
-                repository.participant(task) { result ->
-                    if (result.isSuccess) { dialog.dismiss(); onChanged() }
-                    else if (!verificationRequired(result.exceptionOrNull())) {
-                        binding.error.visibility = View.VISIBLE; binding.error.text = "Không thể cập nhật người nhận."
-                    }
+        }
+        binding.participantAction.setOnClickListener {
+            if (!binding.participantAction.isEnabled || !binding.participantAction.isVisible) return@setOnClickListener
+            binding.participantAction.isEnabled = false
+            repository.setParticipating(task, participating = !task.isCurrentUserParticipant) { result ->
+                if (activity.isFinishing || activity.isDestroyed) return@setParticipating
+                if (result.isSuccess) {
+                    dialog.dismiss()
+                    onChanged()
+                } else if (dialog.isShowing && !verificationRequired(result.exceptionOrNull())) {
+                    binding.participantAction.isEnabled = true
+                    binding.error.setText(R.string.task_detail_participant_error)
+                    binding.error.isVisible = true
                 }
             }
-            binding.participant.append("\nChạm để tự nhận hoặc rút")
         }
         binding.close.setOnClickListener { dialog.dismiss() }
         binding.edit.setOnClickListener { dialog.dismiss(); onEdit(task) }
@@ -258,10 +274,10 @@ internal object TaskDetailDialog {
         dialog.show()
         showSubtasks()
         return OpenDialog(dialog, initialTask) { latest ->
-            if (task.done != latest.done) {
-                task = latest
-                renderCompletion()
-            }
+            val completionChanged = task.done != latest.done
+            task = latest
+            if (completionChanged) renderCompletion()
+            renderParticipants()
         }
     }
 }

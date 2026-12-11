@@ -218,21 +218,27 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
         }
     }
 
-    fun participant(task: HomeTask, callback: (Result<Unit>) -> Unit) {
-        val uid = task.workspaceUid ?: return
-        account(uid, true, callback) {
+    fun setParticipating(task: HomeTask, participating: Boolean, callback: (Result<Unit>) -> Unit) =
+        account(task.workspaceUid, true, callback) {
             requireVerifiedEmail()
             editable(task, false)
-            val row = sql.rows("SELECT * FROM task_participants WHERE task_id=? AND user_uid=?", task.id, uid).firstOrNull()
-            if (row == null) {
-                upsert("task_participants", mapOf("task_id" to task.id, "category_id" to task.categoryId, "user_uid" to uid, "joined_at" to now))
-                enqueue(task.categoryId, "PARTICIPANT", task.id + "/" + uid, "CREATE", 0)
-            } else {
-                sql.execSQL("DELETE FROM task_participants WHERE task_id=? AND user_uid=?", arrayOf(task.id, uid))
-                enqueue(task.categoryId, "PARTICIPANT", task.id + "/" + uid, "WITHDRAW", row.long("revision"))
+            val row = sql.rows(
+                "SELECT revision FROM task_participants WHERE task_id=? AND user_uid=?", task.id, uid
+            ).firstOrNull()
+            when {
+                participating && row == null -> {
+                    upsert("task_participants", mapOf(
+                        "task_id" to task.id, "category_id" to task.categoryId, "user_uid" to uid, "joined_at" to now
+                    ))
+                    enqueue(task.categoryId, "PARTICIPANT", task.id + "/" + uid, "CREATE", 0)
+                }
+                !participating && row != null -> {
+                    sql.execSQL("DELETE FROM task_participants WHERE task_id=? AND user_uid=?", arrayOf(task.id, uid))
+                    enqueue(task.categoryId, "PARTICIPANT", task.id + "/" + uid, "WITHDRAW", row.long("revision"))
+                }
+                else -> Unit
             }
         }
-    }
 
     fun trash(callback: (Result<List<TrashTask>>) -> Unit) = account(currentUid, callback = callback) { trash() }
 

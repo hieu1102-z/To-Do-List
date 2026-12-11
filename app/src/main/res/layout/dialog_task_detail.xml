@@ -40,6 +40,10 @@
                     <ImageView style="@style/TaskDetailIcon" android:src="@drawable/ic_detail_person"/>
                     <TextView style="@style/TaskDetailKey" android:text="@string/task_detail_participant"/>
                     <TextView android:id="@+id/participant" style="@style/TaskDetailValue"/>
+                    <ImageButton android:id="@+id/participantAction"
+                        android:layout_width="48dp" android:layout_height="48dp"
+                        android:background="?android:attr/selectableItemBackgroundBorderless"
+                        android:scaleType="center" android:visibility="gone"/>
                 </LinearLayout>
             </LinearLayout>
             <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="16dp"
