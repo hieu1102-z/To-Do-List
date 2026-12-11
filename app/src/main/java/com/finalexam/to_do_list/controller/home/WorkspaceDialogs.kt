@@ -137,7 +137,8 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
         loading: String,
         updates: Flow<Result<List<Pair<String, () -> Unit>>>>,
         retry: () -> Unit,
-        failureMessage: (Throwable) -> String
+        failureMessage: (Throwable) -> String,
+        onDismiss: () -> Unit = {}
     ) = panel(title, loading) { dialog, binding ->
         binding.secondary.bind(Action(closeLabel, Tone.NEUTRAL) {}, dialog)
         binding.primary.style(activity.getString(R.string.workspace_dialog_retry), Tone.NEUTRAL)
@@ -163,7 +164,10 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
                 }
             }
         }
-        dialog.setOnDismissListener { collection.cancel() }
+        dialog.setOnDismissListener {
+            collection.cancel()
+            onDismiss()
+        }
         binding.root.post { if (dialog.isShowing) collection.start() else collection.cancel() }
     }
 

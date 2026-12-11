@@ -17,11 +17,13 @@ class WorkspaceSyncInboxTest {
 
         inbox.offer(WorkspaceSyncDemand(reconnected = true))
         inbox.offer(WorkspaceSyncDemand(repair = true, categories = mapOf("a" to CategorySyncSignal(2, false))))
+        inbox.offer(WorkspaceSyncDemand(refreshInvitations = true))
         inbox.offer(WorkspaceSyncDemand(categories = mapOf("a" to CategorySyncSignal(3, true))))
         val followUp = checkNotNull(inbox.take())
 
         assertTrue(followUp.reconnected)
         assertTrue(followUp.repair)
+        assertTrue(followUp.refreshInvitations)
         assertEquals(mapOf("a" to CategorySyncSignal(3, true)), followUp.categories)
         assertFalse(inbox.hasPending)
         assertNull(inbox.take())

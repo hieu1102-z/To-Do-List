@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="invitation_notification_channel">Lời mời danh mục</string>
+    <string name="invitation_notification_title">Lời mời danh mục mới</string>
+    <string name="invitation_notification_message">Bạn có %1$d lời mời mới vào danh mục.</string>
+</resources>

@@ -107,7 +107,8 @@ internal object AccountReminders {
     fun clearOtherAccounts(context: Context, uid: String) {
         (prefs(context).all.keys - uid).forEach { cancel(context, it) }
         val manager = context.getSystemService(NotificationManager::class.java)
-        manager.activeNotifications.filter { it.tag != uid }.forEach { manager.cancel(it.tag, it.id) }
+        manager.activeNotifications.filter { it.tag != uid && it.tag != InvitationNotifications.tag(uid) }
+            .forEach { manager.cancel(it.tag, it.id) }
         NotificationPreferences.keepAccount(context, uid)
     }
 

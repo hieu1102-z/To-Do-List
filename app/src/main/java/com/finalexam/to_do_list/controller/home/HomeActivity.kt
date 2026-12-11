@@ -55,6 +55,8 @@ import android.os.Build
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.OnBackPressedCallback
+import com.finalexam.to_do_list.notification.InvitationNotificationIntent
+import com.finalexam.to_do_list.notification.InvitationNotifications
 import com.finalexam.to_do_list.notification.NotificationHelper
 import android.widget.Toast
 import com.finalexam.to_do_list.notification.NotificationPreferences
@@ -89,6 +91,7 @@ open class HomeActivity : WorkspaceActivity() {
     private var profileAvatarImage: ImageView? = null
     private var session: AccountSession? = null
     private var pendingReminderIntent: Intent? = null
+    private var pendingInvitationUid: String? = null
     private var taskDetailDialog: TaskDetailDialog.OpenDialog? = null
     private val profileAvatarPicker = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) saveAvatar { file ->
@@ -136,6 +139,8 @@ open class HomeActivity : WorkspaceActivity() {
             ActivityResultContracts.RequestPermission()
         ) { isGranted ->
             if (isGranted) {
+                session?.takeIf { ::repository.isInitialized && AccountSession.current(this) === it }
+                    ?.let { WorkspaceSync.refreshInvitationNotifications(this, it) }
                 Toast.makeText(
                     this,
                     "Đã bật quyền thông báo!",
@@ -163,7 +168,9 @@ open class HomeActivity : WorkspaceActivity() {
         } else {
             intent.takeIf { ReminderNotificationIntents.taskTarget(it) != null }
         }
-        session = AccountSession.current(this)
+        pendingInvitationUid = if (savedInstanceState == null) InvitationNotificationIntent.targetUid(intent)
+            else savedInstanceState.getString(STATE_PENDING_INVITATION_UID)
+        session = AccountSession.current(this) ?: pendingInvitationUid?.let { AccountSession.restore(this) }
         if (session == null) { openEntrance(pendingReminderIntent); return }
         binding = ActivityHomeBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -224,6 +231,12 @@ open class HomeActivity : WorkspaceActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        val invitationUid = InvitationNotificationIntent.targetUid(intent)
+        if (invitationUid != null) {
+            pendingInvitationUid = invitationUid
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) openInvitationInbox()
+            return
+        }
         if (ReminderNotificationIntents.taskTarget(intent) == null) return
         setIntent(intent)
         pendingReminderIntent = intent
@@ -241,6 +254,7 @@ open class HomeActivity : WorkspaceActivity() {
             auth.refreshProfile()
             repository.start()
             reload()
+            openInvitationInbox()
         }
     }
 
@@ -253,7 +267,17 @@ open class HomeActivity : WorkspaceActivity() {
         outState.putString("selectedDate", selectedDate?.toString())
         outState.putInt("navigation", selectedNavigation)
         outState.putString(STATE_PENDING_REMINDER_URI, pendingReminderIntent?.dataString)
+        outState.putString(STATE_PENDING_INVITATION_UID, pendingInvitationUid)
         super.onSaveInstanceState(outState)
+    }
+
+    private fun openInvitationInbox() {
+        val uid = pendingInvitationUid ?: return
+        pendingInvitationUid = null
+        val current = session ?: return
+        if (!isFinishing && !isDestroyed && current.uid == uid && AccountSession.current(this) === current) {
+            sharing.invitations()
+        }
     }
 
     private fun updateNotificationBadge() {
@@ -2003,6 +2027,10 @@ open class HomeActivity : WorkspaceActivity() {
                 onSwitchChanged = { enabled ->
 
                     NotificationPreferences.setEnabled(this, enabled)
+                    AccountSession.current(this)?.let { current ->
+                        if (enabled) WorkspaceSync.refreshInvitationNotifications(this, current)
+                        else InvitationNotifications.cancel(this, current.uid)
+                    }
 
                     UnifiedTaskRepository.get(this).refreshNotifications { result ->
 
@@ -2082,6 +2110,7 @@ open class HomeActivity : WorkspaceActivity() {
 
     private companion object {
         const val STATE_PENDING_REMINDER_URI = "pendingReminderUri"
+        const val STATE_PENDING_INVITATION_UID = "pendingInvitationUid"
     }
 }
 

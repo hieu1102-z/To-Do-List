@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import com.finalexam.to_do_list.model.local.AppDatabase
 import com.finalexam.to_do_list.model.remote.AuthUser
+import com.finalexam.to_do_list.notification.AccountInvitationAlerts
 import com.finalexam.to_do_list.notification.AccountReminders
 import com.finalexam.to_do_list.notification.TaskReminderScheduler
 
@@ -118,6 +119,7 @@ internal class AccountCache(
             deleteDatabase(file)
         }
         AccountReminders.clearOtherAccounts(context, uid)
+        AccountInvitationAlerts.keepAccount(context, uid)
         avatarDirectory.listFiles()?.filter { it.name != AppDatabase.accountFileName(uid) + ".jpg" }?.forEach {
             check(!it.exists() || it.delete())
         }

@@ -49,6 +49,7 @@ internal class SharingDialogs(
 ) {
     private val active get() = !activity.isFinishing && !activity.isDestroyed
     private val auth get() = AuthRepository.get(activity)
+    private var inboxOpen = false
 
     fun bindMembers(
         category: WorkspaceCategory,
@@ -322,6 +323,7 @@ internal class SharingDialogs(
     }
 
     fun invitations() {
+        if (!active || inboxOpen) return
         if (!WorkspaceSync.configured) return showBackendUnavailable()
         if (auth.user?.emailVerified != true) {
             dialogs.show("Xác minh email", "Xác minh địa chỉ email để xem và nhận lời mời.",
@@ -357,8 +359,10 @@ internal class SharingDialogs(
                     }
                 }
             }
+        inboxOpen = true
         dialogs.liveChoices("Lời mời danh mục", activity.getString(R.string.category_invitations_loading),
-            updates, retry = { retry.value++ }, failureMessage = { reason(it.businessCode()) })
+            updates, retry = { retry.value++ }, failureMessage = { reason(it.businessCode()) },
+            onDismiss = { inboxOpen = false })
     }
 
     private fun invitation(row: Row, session: AccountSession) {
@@ -375,10 +379,17 @@ internal class SharingDialogs(
             dialogs.show(title, message,
                 primary = Action("Chấp nhận") {
                     if (isCurrent()) command("ACCEPT", fields,
-                        "Đã tham gia danh mục. Danh mục sẽ xuất hiện sau khi đồng bộ.") {}
+                        "Đã tham gia danh mục. Danh mục sẽ xuất hiện sau khi đồng bộ.") {
+                        if (isCurrent()) WorkspaceSync.refreshInvitationNotifications(activity, session)
+                    }
                 },
                 secondary = Action("Từ chối", Tone.DESTRUCTIVE) {
-                    if (isCurrent()) command("DECLINE", fields) { if (isCurrent()) invitations() }
+                    if (isCurrent()) command("DECLINE", fields) {
+                        if (isCurrent()) {
+                            WorkspaceSync.refreshInvitationNotifications(activity, session)
+                            invitations()
+                        }
+                    }
                 },
                 extra = Action("Đóng", Tone.NEUTRAL) {})
         }

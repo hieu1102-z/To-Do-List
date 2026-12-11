@@ -8,7 +8,8 @@ internal data class WorkspaceSyncDemand(
     val refreshProfile: Boolean = false,
     val reconnected: Boolean = false,
     val upload: Boolean = false,
-    val categories: Map<String, CategorySyncSignal> = emptyMap()
+    val categories: Map<String, CategorySyncSignal> = emptyMap(),
+    val refreshInvitations: Boolean = false
 ) {
     fun merge(other: WorkspaceSyncDemand) = WorkspaceSyncDemand(
         discover || other.discover,
@@ -16,7 +17,8 @@ internal data class WorkspaceSyncDemand(
         refreshProfile || other.refreshProfile,
         reconnected || other.reconnected,
         upload || other.upload,
-        categories + other.categories
+        categories + other.categories,
+        refreshInvitations || other.refreshInvitations
     )
 }
 

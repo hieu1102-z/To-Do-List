@@ -19,6 +19,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.finalexam.to_do_list.model.local.AppDatabase
+import com.finalexam.to_do_list.notification.AccountInvitationAlerts
 import com.finalexam.to_do_list.notification.AccountReminders
 import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
@@ -26,11 +27,13 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.FirebaseFirestoreSettings
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.MemoryCacheSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -147,6 +150,13 @@ object WorkspaceSync {
     internal fun invitationRefreshes(context: Context, session: AccountSession): Flow<Long> =
         getCoordinator(context.applicationContext, session)?.invitationRefreshes ?: flowOf(0L)
 
+    internal fun refreshInvitationNotifications(context: Context, session: AccountSession) {
+        val appContext = context.applicationContext
+        scope.launch {
+            getCoordinator(appContext, session)?.submit(WorkspaceSyncDemand(refreshInvitations = true))
+        }
+    }
+
     private fun getCoordinator(context: Context, session: AccountSession): Coordinator? {
         if (!configured || AccountSession.current(context) !== session) return null
         coordinator?.takeIf { it.session === session }?.let { return it }
@@ -181,7 +191,7 @@ object WorkspaceSync {
         withContext(Dispatchers.Main.immediate) {
             val runner = getCoordinator(context, session) ?: return@withContext null
             val result = CompletableDeferred<Long?>()
-            runner.submit(WorkspaceSyncDemand(repair = periodic, reconnected = true), result)
+            runner.submit(WorkspaceSyncDemand(repair = periodic, reconnected = true, refreshInvitations = periodic), result)
             try { result.await() } finally { runner.removeWaiter(result) }
         }
 
@@ -198,6 +208,7 @@ object WorkspaceSync {
     fun signOut(context: Context, uid: String) {
         cancelCache(context, name(uid))
         AccountReminders.cancel(context, uid)
+        AccountInvitationAlerts.cancel(context, uid)
         scope.launch {
             val old = coordinator
             if (old?.session?.uid == uid && AccountSession.current(context) !== old.session) {
@@ -245,7 +256,8 @@ object WorkspaceSync {
         private val storage = object : WorkspaceSyncStorage {
             override fun <T> access(work: AccountWorkspace.() -> T) = AccountSession.access(context, session, work)
         }
-        private val pass = WorkspaceSyncPass(storage, WorkspaceRemote(firebase, session.uid, ::active),
+        private val remote = WorkspaceRemote(firebase, session.uid, ::active)
+        private val pass = WorkspaceSyncPass(storage, remote,
             ::active, ::internetAvailable, ::localChanged, { AccountReminders.reconcile(context, this) },
             { uploadRequested })
 
@@ -328,7 +340,7 @@ object WorkspaceSync {
             validated = value
             if (value) {
                 WorkspaceTiming.record("network_validated")
-                submit(WorkspaceSyncDemand(discover = true, reconnected = true))
+                submit(WorkspaceSyncDemand(discover = true, reconnected = true, refreshInvitations = true))
                 invitationRefreshes.value++
             } else {
                 timer?.cancel()
@@ -360,8 +372,11 @@ object WorkspaceSync {
             timer = null
             runner = scope.launch {
                 try {
-                    nextAt = withContext(Dispatchers.IO) { pass.run(demand) }
-                } catch (error: kotlinx.coroutines.CancellationException) {
+                    nextAt = coroutineScope {
+                        if (demand.refreshInvitations) launch { checkInvitationNotifications() }
+                        withContext(Dispatchers.IO) { pass.run(demand) }
+                    }
+                } catch (error: CancellationException) {
                     throw error
                 } catch (_: Exception) {
                     if (active()) WorkspaceTiming.record("sync_failed", code = "LOCAL_SYNC")
@@ -378,6 +393,19 @@ object WorkspaceSync {
                     scheduleForeground()
                 }
             }
+        }
+
+        private suspend fun checkInvitationNotifications() {
+            if (!active() || !internetAvailable() || AuthRepository.get(context).user?.emailVerified != true) return
+            val rows = try {
+                withContext(Dispatchers.IO) { remote.pages("INBOX") }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (active()) WorkspaceTiming.record("invitation_check_failed", code = error.businessCode())
+                return
+            }
+            AccountInvitationAlerts.reconcile(context, session, rows)
         }
 
         private fun scheduleForeground() {
@@ -439,7 +467,7 @@ object WorkspaceSync {
                     val cid = path.takeIf { it.startsWith("categories/") }?.substringAfter('/')
                     val demand = if (cid == null) {
                         if (error == null) invitationRefreshes.value++
-                        WorkspaceSyncDemand(discover = true)
+                        WorkspaceSyncDemand(discover = true, refreshInvitations = error == null)
                     } else {
                         val seq = snapshot?.getLong("server_seq")
                         WorkspaceTiming.record("firestore_signal", categoryId = cid, serverSeq = seq)

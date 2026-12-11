@@ -11,6 +11,7 @@
     <exclude domain="file" path="profile-avatar.jpg" />
     <exclude domain="sharedpref" path="account_session.xml" />
     <exclude domain="sharedpref" path="account_reminders.xml" />
+    <exclude domain="sharedpref" path="invitation_alerts.xml" />
     <exclude domain="sharedpref" path="notification_settings.xml" />
     <exclude domain="sharedpref" path="guest_profile.xml" />
     <!--
