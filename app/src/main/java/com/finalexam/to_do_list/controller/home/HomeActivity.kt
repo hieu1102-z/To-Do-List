@@ -33,12 +33,16 @@ import com.finalexam.to_do_list.model.repository.*
 import androidx.annotation.DrawableRes
 import androidx.annotation.IdRes
 import androidx.annotation.StringRes
+import androidx.activity.viewModels
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import com.finalexam.to_do_list.MainActivity
 import com.finalexam.to_do_list.model.repository.AccountCache
 import com.finalexam.to_do_list.model.repository.AccountSession
@@ -53,6 +57,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Calendar
 import java.util.Locale
+import kotlin.coroutines.resume
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
@@ -85,6 +90,9 @@ open class HomeActivity : WorkspaceActivity() {
     private val workspaceDialogs by lazy { WorkspaceDialogs(this) }
     private val sharing by lazy { SharingDialogs(this, repository, workspaceDialogs) }
     private val categorySettings by lazy { CategorySettingsDialog(this, repository, workspaceDialogs, sharing) }
+    private val workspaceInvitations by viewModels<WorkspaceInvitations>()
+    private val workspacePages = MutableStateFlow<OpenWorkspacePage?>(null)
+    private val workspacePage get() = workspacePages.value
     private var selectedDate: LocalDate? = null
     private var selectedNavigation = 0
     private var calendarRefresh: (() -> Unit)? = null
@@ -181,7 +189,8 @@ open class HomeActivity : WorkspaceActivity() {
         }
         pendingInvitationUid = if (savedInstanceState == null) InvitationNotificationIntent.targetUid(intent)
             else savedInstanceState.getString(STATE_PENDING_INVITATION_UID)
-        session = AccountSession.current(this) ?: pendingInvitationUid?.let { AccountSession.restore(this) }
+        val savedPageUid = savedInstanceState?.getString(STATE_WORKSPACE_PAGE_UID)
+        session = AccountSession.current(this) ?: (pendingInvitationUid ?: savedPageUid)?.let { AccountSession.restore(this) }
         if (session == null) { openEntrance(pendingReminderIntent); return }
         binding = ActivityHomeBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -199,7 +208,8 @@ open class HomeActivity : WorkspaceActivity() {
             CategoryRef(WorkspaceRef(savedInstanceState.getString("categoryUid")), it)
         }
         categoryWritable = savedInstanceState?.getBoolean("categoryWritable", true) ?: true
-        observeBadgeSources(checkNotNull(session))
+        val current = checkNotNull(session)
+        observeBadgeSources(current)
         selectedDate = savedInstanceState?.getString("selectedDate")?.let(LocalDate::parse)
         selectedNavigation = savedInstanceState?.getInt("navigation") ?: 0
         binding.addTask.setOnClickListener { editTask(null) }
@@ -215,6 +225,7 @@ open class HomeActivity : WorkspaceActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
+                    workspacePage != null -> showPersonalScreen()
                     reminderRefresh != null -> closeNotificationPage()
                     searchPageOpen -> { searchPageOpen = false; showHomeScreen() }
                     profileEditorOpen -> { profileEditorOpen = false; showPersonalScreen() }
@@ -225,13 +236,36 @@ open class HomeActivity : WorkspaceActivity() {
                 }
             }
         })
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                workspacePages.collectLatest { page ->
+                    if (page == null) return@collectLatest
+                    val isCurrent = {
+                        workspacePage === page && isCurrentSession(current) &&
+                            lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                    }
+                    when (page.destination) {
+                        WorkspacePage.INVITATIONS -> displayInvitations(page.view, current, isCurrent)
+                        WorkspacePage.SYNC_ISSUES -> displaySyncIssues(page, isCurrent)
+                    }
+                }
+            }
+        }
         render()
+        if (savedPageUid != null && savedPageUid == session?.uid) {
+            WorkspacePage.entries.firstOrNull { it.name == savedInstanceState?.getString(STATE_WORKSPACE_PAGE) }
+                ?.let { destination ->
+                    openWorkspacePage(destination)
+                    if (workspacePage == null) showPersonalScreen()
+                }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         val invitationUid = InvitationNotificationIntent.targetUid(intent)
         if (invitationUid != null) {
+            if (invitationUid != session?.uid) return
             pendingInvitationUid = invitationUid
             if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) openInvitationInbox()
             return
@@ -245,7 +279,11 @@ open class HomeActivity : WorkspaceActivity() {
     override fun onResume() {
         super.onResume()
         if (isFinishing) return
-        if (session == null || AccountSession.current(this) !== session) { openEntrance(pendingReminderIntent); return }
+        if (session == null || AccountSession.current(this) !== session) {
+            closeWorkspacePage()
+            openEntrance(pendingReminderIntent)
+            return
+        }
 
         if (::repository.isInitialized) {
             refreshReminderInbox()
@@ -266,20 +304,120 @@ open class HomeActivity : WorkspaceActivity() {
         outState.putInt("navigation", selectedNavigation)
         outState.putString(STATE_PENDING_REMINDER_URI, pendingReminderIntent?.dataString)
         outState.putString(STATE_PENDING_INVITATION_UID, pendingInvitationUid)
+        workspacePage?.let {
+            outState.putString(STATE_WORKSPACE_PAGE, it.destination.name)
+            outState.putString(STATE_WORKSPACE_PAGE_UID, session?.uid)
+        }
         super.onSaveInstanceState(outState)
+    }
+
+    override fun onDestroy() {
+        closeWorkspacePage()
+        super.onDestroy()
     }
 
     private fun openInvitationInbox() {
         val uid = pendingInvitationUid ?: return
         pendingInvitationUid = null
         val current = session ?: return
-        if (!isFinishing && !isDestroyed && current.uid == uid && AccountSession.current(this) === current) {
-            sharing.invitations()
-        }
+        if (current.uid == uid && isCurrentSession(current)) openWorkspacePage(WorkspacePage.INVITATIONS)
     }
 
     private fun isCurrentSession(expected: AccountSession): Boolean =
         !isFinishing && !isDestroyed && AccountSession.current(this) === expected
+
+    private enum class WorkspacePage(@get:StringRes val title: Int, @get:StringRes val empty: Int) {
+        INVITATIONS(R.string.invitation_notification_channel, R.string.workspace_invitations_empty),
+        SYNC_ISSUES(R.string.sync_conflict_list_title, R.string.workspace_sync_issues_empty)
+    }
+
+    private class OpenWorkspacePage(
+        val destination: WorkspacePage,
+        val view: WorkspaceListPage,
+        val syncReloads: MutableStateFlow<Long>
+    ) {
+        fun refreshSyncIssues() { syncReloads.value++ }
+    }
+
+    private fun openWorkspacePage(destination: WorkspacePage) {
+        val current = session?.takeIf(::isCurrentSession) ?: return
+        if (workspacePage?.destination == destination) return
+        if (destination == WorkspacePage.INVITATIONS && !sharing.requireVerified()) return
+        closeWorkspacePage()
+        taskDetailDialog?.dialog?.dismiss()
+        categorySettings.dismiss()
+        categoryDialogs.keys.toList().forEach { it.dismiss() }
+        categoryDialogs.clear()
+        reminderRefresh = null
+        returnFromNotification = null
+        trashRefresh = null
+        calendarRefresh = null
+        searchRefresh = null
+        searchPageOpen = false
+        profileEditorOpen = false
+        categoryFormOpen = false
+        selectedNavigation = 3
+
+        val syncReloads = MutableStateFlow(0L)
+        val view = WorkspaceListPage(this, destination.title, destination.empty, ::showPersonalScreen) {
+            if (destination == WorkspacePage.INVITATIONS) workspaceInvitations.retry(current)
+            else syncReloads.value++
+        }
+        showScreenWithNavigation(view, selectedNavigation, includeTopInset = true)
+        view.render(loading = true)
+        workspacePages.value = OpenWorkspacePage(destination, view, syncReloads)
+    }
+
+    private fun closeWorkspacePage() {
+        val previous = workspacePage ?: return
+        workspacePages.value = null
+        if (previous.destination == WorkspacePage.SYNC_ISSUES) sharing.closeSyncIssue()
+    }
+
+    private suspend fun displayInvitations(view: WorkspaceListPage, current: AccountSession, isCurrent: () -> Boolean) {
+        val dateFormat = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm").withZone(zone)
+        workspaceInvitations.state(current).collect { state ->
+            if (!isCurrent()) return@collect
+            if (state.verificationRequired) {
+                showPersonalScreen()
+                sharing.showVerificationRequired()
+                return@collect
+            }
+            val cards = state.cards.map { invitation ->
+                fun respond(accept: Boolean) {
+                    if (isCurrent()) workspaceInvitations.respond(current, invitation.id, accept)
+                }
+                WorkspaceCard(invitation.category, listOf(
+                    getString(R.string.workspace_invitation_inviter, invitation.inviter),
+                    getString(R.string.workspace_invitation_role, invitation.role),
+                    getString(R.string.workspace_invitation_expiry, dateFormat.format(Instant.ofEpochMilli(invitation.expiresAt)))
+                ), listOf(
+                    WorkspaceCardAction(getString(R.string.workspace_invitation_accept), emphasized = true,
+                        enabled = !invitation.busy) { respond(true) },
+                    WorkspaceCardAction(getString(R.string.workspace_invitation_decline), enabled = !invitation.busy) { respond(false) }
+                ), error = invitation.error)
+            }
+            view.render(cards, state.loading, state.error, state.message)
+        }
+    }
+
+    private suspend fun displaySyncIssues(page: OpenWorkspacePage, isCurrent: () -> Boolean) {
+        WorkspaceSync.changes.combine(page.syncReloads) { _, _ -> Unit }.collectLatest {
+            if (!isCurrent()) return@collectLatest
+            val result = suspendCancellableCoroutine<Result<List<SyncIssueCard>>> { continuation ->
+                sharing.loadSyncIssues { continuation.resume(it) }
+            }
+            if (!isCurrent()) return@collectLatest
+            result.fold({ issues ->
+                page.view.render(issues.map { issue ->
+                    val actions = if (issue.canResolve) listOf(WorkspaceCardAction(getString(R.string.workspace_sync_issue_details)) {
+                        if (isCurrent()) sharing.showSyncIssue(issue, isCurrent, page::refreshSyncIssues)
+                    }) else emptyList()
+                    WorkspaceCard(issue.title, listOf(issue.category, issue.reason), actions)
+                })
+            }, { page.view.render(error = getString(R.string.workspace_sync_issues_load_error)) })
+        }
+    }
 
     private fun observeBadgeSources(current: AccountSession) = lifecycleScope.launch {
         repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -442,9 +580,20 @@ open class HomeActivity : WorkspaceActivity() {
         val newLocks = content.lockedCategoryIds.any { it !in lockedCategoryIds }
         lockedCategoryIds = content.lockedCategoryIds
         val verified = auth.user?.emailVerified == true
-        if (verifiedForContent && !verified) categorySettings.dismiss()
+        val lostVerification = verifiedForContent && !verified
+        if (lostVerification) categorySettings.dismiss()
         verifiedForContent = verified
-        sharing.dismissProtectedContent(lockedCategoryIds, newLocks)
+        sharing.dismissProtectedContent(lockedCategoryIds)
+        val page = workspacePage
+        when (page?.destination) {
+            WorkspacePage.INVITATIONS -> if (!verified) showPersonalScreen()
+            WorkspacePage.SYNC_ISSUES -> if (newLocks || lostVerification) {
+                sharing.closeSyncIssue()
+                page.view.render(loading = true)
+                page.refreshSyncIssues()
+            }
+            null -> Unit
+        }
         categoryDialogs.entries.removeAll { (dialog, cid) ->
             if (cid in lockedCategoryIds) dialog.dismiss()
             !dialog.isShowing
@@ -587,12 +736,17 @@ open class HomeActivity : WorkspaceActivity() {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
                 contentDescription = name; isClickable = true; isFocusable = true; isSelected = selected == index
                 setOnClickListener {
+                    val leavingWorkspacePage = workspacePage != null
+                    closeWorkspacePage()
                     reminderRefresh = null
                     returnFromNotification = null
                     when (index) {
                         0 -> showHomeScreen()
                         1 -> selectCalendarDate()
-                        2 -> selectCategory()
+                        2 -> {
+                            if (leavingWorkspacePage) showCategoryScreen(categoryOptions)
+                            selectCategory()
+                        }
                         3 -> showPersonalScreen()
                     }
                 }
@@ -1111,15 +1265,6 @@ open class HomeActivity : WorkspaceActivity() {
         renderBadgeViews()
     }
 
-    private fun requireSharingAccount() {
-        if (!WorkspaceSync.configured) return sharing.showBackendUnavailable()
-        workspaceDialogs.choices("Chia sẻ danh mục", listOf(
-            "Danh mục" to { selectCategory() },
-            "Lời mời danh mục" to { sharing.invitations() },
-            "Vấn đề đồng bộ" to { sharing.conflicts(::refreshTasks) }
-        ))
-    }
-
     private fun signOutWorkspace() {
         auth.signOut()
         openEntrance()
@@ -1188,7 +1333,7 @@ open class HomeActivity : WorkspaceActivity() {
 
     private fun renderCurrentTasks() {
         render()
-        if (selectedNavigation == 2 && !categoryFormOpen) showCategoryScreen(categoryOptions)
+        if (workspacePage == null && selectedNavigation == 2 && !categoryFormOpen) showCategoryScreen(categoryOptions)
         calendarRefresh?.invoke()
         searchRefresh?.invoke()
     }
@@ -1865,6 +2010,7 @@ open class HomeActivity : WorkspaceActivity() {
     }
 
     private fun showPersonalScreen() {
+        closeWorkspacePage()
         selectedNavigation = 3
         trashRefresh = null
         calendarRefresh = null
@@ -2205,11 +2351,11 @@ open class HomeActivity : WorkspaceActivity() {
         // Đăng xuất
         if (user != null) {
             content.addView(card().apply {
-                addView(settingRow("✉", "Lời mời danh mục", badgeId = R.id.personalInvitationBadge).apply {
-                    setOnClickListener { sharing.invitations() }
+                addView(settingRow("✉", getString(WorkspacePage.INVITATIONS.title), badgeId = R.id.personalInvitationBadge).apply {
+                    setOnClickListener { openWorkspacePage(WorkspacePage.INVITATIONS) }
                 })
-                addView(settingRow("↻", "Vấn đề đồng bộ", badgeId = R.id.personalConflictBadge).apply {
-                    setOnClickListener { sharing.conflicts(::refreshTasks) }
+                addView(settingRow("↻", getString(WorkspacePage.SYNC_ISSUES.title), badgeId = R.id.personalConflictBadge).apply {
+                    setOnClickListener { openWorkspacePage(WorkspacePage.SYNC_ISSUES) }
                 })
             })
         }
@@ -2250,6 +2396,8 @@ open class HomeActivity : WorkspaceActivity() {
     private companion object {
         const val STATE_PENDING_REMINDER_URI = "pendingReminderUri"
         const val STATE_PENDING_INVITATION_UID = "pendingInvitationUid"
+        const val STATE_WORKSPACE_PAGE = "workspacePage"
+        const val STATE_WORKSPACE_PAGE_UID = "workspacePageUid"
     }
 }
 

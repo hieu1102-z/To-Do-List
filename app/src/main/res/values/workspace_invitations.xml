@@ -1,0 +1,17 @@
+<resources>
+    <string name="invitation_unknown_category">Danh mục chưa rõ tên</string>
+    <string name="invitation_unknown_sender">Người mời chưa rõ tên</string>
+    <string name="invitation_role_editor">Chỉnh sửa</string>
+    <string name="invitation_role_viewer">Chỉ xem</string>
+    <string name="invitation_accepted">Đã tham gia danh mục. Danh mục sẽ xuất hiện sau khi đồng bộ.</string>
+    <string name="invitation_declined">Đã từ chối lời mời.</string>
+    <string name="invitation_backend_unavailable">Bản APK này chưa được cấu hình máy chủ đồng bộ.</string>
+    <string name="invitation_connection_failed">Không thể kết nối máy chủ.</string>
+    <string name="invitation_changed">Lời mời đã thay đổi. Vui lòng thử lại.</string>
+    <string name="invitation_expired">Lời mời đã hết hạn.</string>
+    <string name="invitation_already_answered">Lời mời đã được xử lý.</string>
+    <string name="invitation_permission_denied">Bạn không có quyền thực hiện thao tác này.</string>
+    <string name="invitation_category_unavailable">Danh mục không còn khả dụng.</string>
+    <string name="invitation_category_busy">Máy chủ đang dọn danh mục. Hãy thử lại sau.</string>
+    <string name="invitation_request_failed">Không thể hoàn tất thao tác.</string>
+</resources>

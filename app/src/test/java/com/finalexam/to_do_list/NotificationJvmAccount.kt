@@ -30,13 +30,13 @@ internal class NotificationJvmAccount(emailVerified: Boolean = true) : Closeable
     private val previousSession = ReflectionHelpers.getField<AccountSession?>(coordinator, "session")
     private val previousAuth = ReflectionHelpers.getStaticField<AuthRepository?>(AuthRepository::class.java, "instance")
     private val previousTasks = ReflectionHelpers.getStaticField<UnifiedTaskRepository?>(UnifiedTaskRepository::class.java, "instance")
+    private val gateway = RegistrationGateway().apply {
+        currentUser = AuthUser(uid, "$uid@example.test", "Test user", emailVerified)
+    }
     private val tasks: UnifiedTaskRepository
     private val taskWorker: ExecutorService
 
     init {
-        val gateway = RegistrationGateway().apply {
-            currentUser = AuthUser(uid, "$uid@example.test", "Test user", emailVerified)
-        }
         val auth = AuthRepository(gateway, AccountProfileStore {}, Executor { it.run() }, { it() })
         ReflectionHelpers.setStaticField(AuthRepository::class.java, "instance", auth)
         ReflectionHelpers.setStaticField(UnifiedTaskRepository::class.java, "instance", null)
@@ -68,6 +68,10 @@ internal class NotificationJvmAccount(emailVerified: Boolean = true) : Closeable
     fun coldStart() {
         awaitRepositoryIdle()
         ReflectionHelpers.setField(coordinator, "session", null)
+    }
+
+    fun loseEmailVerification() {
+        gateway.currentUser = requireNotNull(gateway.currentUser).copy(emailVerified = false)
     }
 
     fun awaitRepositoryIdle() {

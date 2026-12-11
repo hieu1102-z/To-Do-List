@@ -1,11 +1,13 @@
 package com.finalexam.to_do_list
 
 import android.app.Application
-import android.app.Dialog
 import android.content.Intent
 import android.os.Bundle
 import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
 import android.widget.TextView
+import androidx.core.view.descendants
 import androidx.test.core.app.ApplicationProvider
 import com.finalexam.to_do_list.controller.home.HomeActivity
 import com.finalexam.to_do_list.model.repository.AccountSession
@@ -26,7 +28,6 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
 import org.robolectric.annotation.SQLiteMode
-import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], application = Application::class, manifest = Config.NONE)
@@ -47,50 +48,90 @@ class InvitationNotificationRouteTest {
         assertNull(ReminderNotificationIntents.taskTarget(intent))
     }
 
-    @Test fun coldTap() = NotificationJvmAccount().use { account ->
+    @Test fun coldTapRestoresOnlyAnOpenPage() = NotificationJvmAccount().use { account ->
         assumeTrue(WorkspaceSync.configured)
         account.coldStart()
         val tapped = InvitationNotificationIntent.openInbox(account.context, account.uid)
-        val state = Bundle()
+        val openState = Bundle()
         Robolectric.buildActivity(HomeActivity::class.java, tapped).use { home ->
             home.get().setTheme(R.style.Theme_ToDoList)
             home.setup()
             assertEquals(account.uid, AccountSession.current(account.context)?.uid)
-            inbox().dismiss()
-            home.saveInstanceState(state)
+            inbox(home.get())
+            home.saveInstanceState(openState)
+        }
+
+        val closedState = Bundle()
+        Robolectric.buildActivity(HomeActivity::class.java, tapped).use { home ->
+            home.get().setTheme(R.style.Theme_ToDoList)
+            home.create(openState).start().resume().postResume().visible()
+            inbox(home.get())
+            home.get().onBackPressedDispatcher.onBackPressed()
+            assertPersonalScreen(home.get())
+            home.saveInstanceState(closedState)
         }
 
         Robolectric.buildActivity(HomeActivity::class.java, tapped).use { home ->
             home.get().setTheme(R.style.Theme_ToDoList)
-            home.create(state).start().resume().postResume().visible()
-            shadowOf(Looper.getMainLooper()).idle()
-            assertFalse(ShadowDialog.getLatestDialog()?.isShowing == true)
+            home.create(closedState).start().resume().postResume().visible()
+            drain(account)
+            assertNull(home.get().findViewById<View>(R.id.workspace_list_page))
         }
     }
 
-    @Test fun warmTap() = NotificationJvmAccount().use { account ->
+    @Test fun warmNotificationTap() = NotificationJvmAccount().use { account ->
         assumeTrue(WorkspaceSync.configured)
         Robolectric.buildActivity(HomeActivity::class.java).use { home ->
-            home.get().setTheme(R.style.Theme_ToDoList)
-            home.setup().pause().stop()
-            home.newIntent(InvitationNotificationIntent.openInbox(account.context, "different-account"))
+            val activity = home.get().apply { setTheme(R.style.Theme_ToDoList) }
+            home.setup()
+            val window = activity.findViewById<ViewGroup>(android.R.id.content)
+            assertTrue(window.descendants.single { it.contentDescription == "Danh mục" }.performClick())
+            home.pause().stop()
+            val mismatched = InvitationNotificationIntent.openInbox(account.context, "different-account")
+            home.newIntent(mismatched)
             home.restart().start().resume().postResume().visible()
-            shadowOf(Looper.getMainLooper()).idle()
-            assertFalse(ShadowDialog.getLatestDialog()?.isShowing == true)
+            drain(account)
+            assertNull(activity.findViewById<View>(R.id.workspace_list_page))
 
             val tapped = InvitationNotificationIntent.openInbox(account.context, account.uid)
             home.newIntent(tapped)
-            val open = inbox()
+            val open = inbox(activity)
             home.newIntent(tapped)
-            assertSame(open, inbox())
+            home.newIntent(mismatched)
+            WorkspaceSync.changed()
+            drain(account)
+            assertSame(open, inbox(activity))
+
+            assertTrue(open.descendants.single { it.contentDescription == "Quay lại" }.performClick())
+            assertPersonalScreen(activity)
+
+            home.newIntent(tapped)
+            assertTrue(inbox(activity).descendants.single { it.contentDescription == "Danh mục" }.performClick())
+            drain(account)
+            assertNull(activity.findViewById<View>(R.id.workspace_list_page))
+            assertTrue(window.descendants.single { it.contentDescription == "Danh mục" }.isSelected)
         }
     }
 
-    private fun inbox(): Dialog {
+    private fun inbox(activity: HomeActivity): ViewGroup {
         shadowOf(Looper.getMainLooper()).idle()
-        val dialog = requireNotNull(ShadowDialog.getLatestDialog())
-        assertTrue(dialog.isShowing)
-        assertEquals("Lời mời danh mục", dialog.findViewById<TextView>(R.id.heading).text.toString())
-        return dialog
+        val page = requireNotNull(activity.findViewById<ViewGroup>(R.id.workspace_list_page))
+        assertEquals("Lời mời danh mục", page.findViewById<TextView>(R.id.workspace_list_title).text.toString())
+        assertTrue(activity.findViewById<View>(R.id.personalNavigation).isSelected)
+        return page
+    }
+
+    private fun assertPersonalScreen(activity: HomeActivity) {
+        assertNull(activity.findViewById<View>(R.id.workspace_list_page))
+        assertTrue(activity.findViewById<View>(R.id.personalNavigation).isSelected)
+        assertTrue(activity.findViewById<ViewGroup>(android.R.id.content).descendants.filterIsInstance<TextView>()
+            .any { it.text.toString() == "Lời mời danh mục" && it.isShown })
+    }
+
+    private fun drain(account: NotificationJvmAccount) {
+        repeat(3) {
+            account.awaitRepositoryIdle()
+            shadowOf(Looper.getMainLooper()).idle()
+        }
     }
 }

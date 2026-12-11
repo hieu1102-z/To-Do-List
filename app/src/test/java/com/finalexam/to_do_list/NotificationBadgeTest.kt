@@ -4,15 +4,14 @@ import android.app.Application
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.descendants
 import com.finalexam.to_do_list.controller.home.HomeActivity
 import com.finalexam.to_do_list.model.repository.AccountSession
-import com.finalexam.to_do_list.model.repository.UnifiedTaskRepository
 import com.finalexam.to_do_list.model.repository.WorkspaceSync
 import com.finalexam.to_do_list.model.repository.defaultCategoryId
-import com.finalexam.to_do_list.model.repository.string
 import com.finalexam.to_do_list.model.repository.taskFields
 import com.finalexam.to_do_list.model.repository.uuid
 import com.finalexam.to_do_list.notification.NotificationPreferences
@@ -38,14 +37,15 @@ class NotificationBadgeTest {
         NotificationPreferences.setEnabled(account.context, false)
         val taskIds = listOf("Nhắc thứ nhất", "Nhắc thứ hai", "Việc chưa có hạn").map(account::seedTask)
         val dueAt = System.currentTimeMillis() - 1_000L
-        val conflictIds = account.access {
+        account.access {
             sql.execSQL("UPDATE tasks SET due_at=? WHERE id IN (?,?)", arrayOf(dueAt, taskIds[0], taskIds[1]))
-            taskIds.map { taskId ->
+            taskIds.take(2).forEach { taskId ->
                 enqueue(defaultCategoryId(uid), "TASK", taskId, "UPDATE", 1, mapOf("title" to "Bản nháp"))
                 val command = commands().last()
                 failed(command, "REVISION_CONFLICT", retry = false)
-                command.string("operation_id")
             }
+            val setup = commands().single { envelope(it)["kind"] == "ENSURE_DEFAULT_CATEGORY" }
+            failed(setup, "INVALID_ARGUMENT", retry = false)
         }
 
         Robolectric.buildActivity(HomeActivity::class.java).use { controller ->
@@ -70,9 +70,12 @@ class NotificationBadgeTest {
 
             assertTrue(activity.badgeOwner(R.id.personalConflictBadge).performClick())
             drain(account)
-            val conflicts = requireNotNull(ShadowDialog.getLatestDialog())
-            assertTrue(conflicts.isShowing)
-            conflicts.dismiss()
+            val syncPage = requireNotNull(activity.findViewById<ViewGroup>(R.id.workspace_list_page))
+            assertEquals("Vấn đề đồng bộ", syncPage.findViewById<TextView>(R.id.workspace_list_title).text.toString())
+            assertTrue(syncPage.descendants.filterIsInstance<TextView>()
+                .any { it.text.toString() == "Thay đổi danh mục" })
+            assertEquals(2, syncPage.detailButtons().size)
+            activity.onBackPressedDispatcher.onBackPressed()
             activity.assertBadge(R.id.personalConflictBadge, "3")
             activity.assertBadge(R.id.personalNavigationBadge, "6")
 
@@ -82,10 +85,18 @@ class NotificationBadgeTest {
             activity.assertBadge(R.id.personalReminderBadge, null)
             activity.assertBadge(R.id.personalNavigationBadge, "4")
 
-            UnifiedTaskRepository.get(account.context).discard(conflictIds.first()) {
-                assertTrue(it.isSuccess)
-            }
+            assertTrue(activity.badgeOwner(R.id.personalConflictBadge).performClick())
             drain(account)
+            val updatedSyncPage = requireNotNull(activity.findViewById<ViewGroup>(R.id.workspace_list_page))
+            assertTrue(updatedSyncPage.detailButtons().first().performClick())
+            val comparison = requireNotNull(ShadowDialog.getLatestDialog())
+            assertTrue(comparison.isShowing)
+            val discard = comparison.findViewById<ViewGroup>(android.R.id.content).descendants.filterIsInstance<Button>()
+                .single { it.text.toString() == "Bỏ thay đổi" }
+            assertTrue(discard.performClick())
+            drain(account)
+            assertEquals(1, updatedSyncPage.detailButtons().size)
+            activity.onBackPressedDispatcher.onBackPressed()
             activity.assertBadge(R.id.personalConflictBadge, "2")
             activity.assertBadge(R.id.personalNavigationBadge, "3")
 
@@ -161,6 +172,9 @@ class NotificationBadgeTest {
 
     private fun HomeActivity.badgeOwner(id: Int): View =
         generateSequence(findViewById<View>(id)) { it.parent as? View }.first { it.isClickable }
+
+    private fun ViewGroup.detailButtons() = descendants.filterIsInstance<Button>()
+        .filter { it.text.toString() == "Chi tiết" }.toList()
 
     private fun HomeActivity.clickNavigation(label: String) {
         val content = findViewById<ViewGroup>(android.R.id.content)

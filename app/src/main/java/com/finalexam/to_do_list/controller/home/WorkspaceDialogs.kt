@@ -18,28 +18,18 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
 import androidx.core.content.ContextCompat
-import androidx.core.view.AccessibilityDelegateCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.core.view.isVisible
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.repeatOnLifecycle
 import com.finalexam.to_do_list.R
 import com.finalexam.to_do_list.controller.auth.RegisterActivity
 import com.finalexam.to_do_list.databinding.DialogWorkspaceBinding
-import com.finalexam.to_do_list.databinding.ViewSyncConflictCardBinding
 import com.finalexam.to_do_list.databinding.ViewWorkspaceNoticeBinding
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.launch
 
 internal class WorkspaceDialogs(private val activity: ComponentActivity) {
     enum class Tone { NEUTRAL, PRIMARY, DESTRUCTIVE }
 
     data class Action(val label: String, val tone: Tone = Tone.PRIMARY, val run: () -> Unit)
-    data class ConflictChoice(val title: String, val category: String, val reason: String, val onSelect: () -> Unit)
 
     private val closeLabel get() = activity.getString(R.string.workspace_dialog_close)
     private val cancelLabel get() = activity.getString(R.string.task_delete_cancel)
@@ -75,33 +65,6 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
         binding.secondary.bind(secondary, dialog)
         primary?.let { binding.primary.bind(it, dialog) }
         extra?.let { binding.extra.bind(it, dialog) }
-    }
-
-    fun conflictChoices(choices: List<ConflictChoice>): AlertDialog? {
-        val message = activity.getString(R.string.workspace_dialog_empty).takeIf { choices.isEmpty() }
-        return panel(activity.getString(R.string.sync_conflict_list_title), message) { dialog, binding ->
-            binding.secondary.bind(Action(closeLabel, Tone.NEUTRAL) {}, dialog)
-            choices.forEachIndexed { index, choice ->
-                val card = ViewSyncConflictCardBinding.inflate(activity.layoutInflater, binding.options, false)
-                card.issueTitle.text = choice.title
-                card.issueCategory.text = choice.category
-                card.issueReason.text = choice.reason
-                ViewCompat.setScreenReaderFocusable(card.root, true)
-                ViewCompat.setAccessibilityDelegate(card.root, object : AccessibilityDelegateCompat() {
-                    override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
-                        super.onInitializeAccessibilityNodeInfo(host, info)
-                        info.className = Button::class.java.name
-                    }
-                })
-                card.root.setOnClickListener {
-                    dialog.dismiss()
-                    choice.onSelect()
-                }
-                binding.options.addView(card.root, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { if (index > 0) topMargin = dp(8) })
-            }
-        }
     }
 
     fun selectConflictFields(
@@ -147,45 +110,6 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
             binding.secondary.bind(Action(closeLabel, Tone.NEUTRAL) {}, dialog)
             binding.addChoices(options, dialog)
         }
-    }
-
-    fun liveChoices(
-        title: String,
-        loading: String,
-        updates: Flow<Result<List<Pair<String, () -> Unit>>>>,
-        retry: () -> Unit,
-        failureMessage: (Throwable) -> String,
-        onDismiss: () -> Unit = {}
-    ) = panel(title, loading) { dialog, binding ->
-        binding.secondary.bind(Action(closeLabel, Tone.NEUTRAL) {}, dialog)
-        binding.primary.style(activity.getString(R.string.workspace_dialog_retry), Tone.NEUTRAL)
-        binding.primary.isVisible = false
-        binding.primary.setOnClickListener { retry() }
-        binding.message.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-
-        val collection = activity.lifecycleScope.launch(start = CoroutineStart.LAZY) {
-            activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                updates.collect { result ->
-                    if (!dialog.isShowing) return@collect
-                    result.fold({ options ->
-                        binding.options.removeAllViews()
-                        binding.addChoices(options, dialog)
-                        binding.message.setText(R.string.workspace_dialog_empty)
-                        binding.message.isVisible = options.isEmpty()
-                        binding.primary.isVisible = false
-                    }, { error ->
-                        binding.message.text = failureMessage(error)
-                        binding.message.isVisible = true
-                        binding.primary.isVisible = true
-                    })
-                }
-            }
-        }
-        dialog.setOnDismissListener {
-            collection.cancel()
-            onDismiss()
-        }
-        binding.root.post { if (dialog.isShowing) collection.start() else collection.cancel() }
     }
 
     private fun DialogWorkspaceBinding.addChoices(choices: List<Pair<String, () -> Unit>>, dialog: AlertDialog) {
