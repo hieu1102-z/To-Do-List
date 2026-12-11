@@ -6,7 +6,6 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.ViewGroup
-import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.PopupMenu
 import androidx.activity.ComponentActivity
@@ -30,12 +29,18 @@ internal class CategorySettingsDialog(
     private val dialogs: WorkspaceDialogs,
     private val sharing: SharingDialogs
 ) {
-    fun show(category: WorkspaceCategory, changed: () -> Unit, deleted: () -> Unit) {
-        if (activity.isFinishing || activity.isDestroyed) return
-        val session = AccountSession.current(activity)?.takeIf { it.uid == category.ref.workspace.uid } ?: return
+    private var open: AlertDialog? = null
+
+    fun dismiss() = open?.dismiss()
+
+    fun show(category: WorkspaceCategory, changed: () -> Unit, deleted: () -> Unit): AlertDialog? {
+        if (activity.isFinishing || activity.isDestroyed) return null
+        val session = AccountSession.current(activity)?.takeIf { it.uid == category.ref.workspace.uid } ?: return null
         val binding = DialogCategorySettingsBinding.inflate(activity.layoutInflater)
         val dialog = AlertDialog.Builder(activity).create()
         dialog.setView(binding.root, 0, 0, 0, 0)
+        var confirmation: AlertDialog? = null
+        var iconPicker: PopupMenu? = null
 
         val canEdit = category.role == "OWNER"
         var iconKey = category.icon
@@ -104,6 +109,7 @@ internal class CategorySettingsDialog(
             binding.iconChoice.setOnClickListener {
                 val options = CategoryIcon.entries
                 val popup = PopupMenu(activity, binding.iconChoice)
+                iconPicker = popup
                 if (Build.VERSION.SDK_INT >= 29) popup.setForceShowIcon(true)
                 val menuIconColor = ContextCompat.getColor(activity, R.color.ink)
                 options.forEachIndexed { index, icon ->
@@ -150,13 +156,14 @@ internal class CategorySettingsDialog(
                     dialog.dismiss()
                     changed()
                 }.onFailure { error ->
+                    if (sharing.showVerificationFailure(error, dialog::dismiss)) return@onFailure
                     showError(error.message ?: activity.getString(R.string.category_settings_save_error))
                     updateActions()
                 }
             }
         }
         binding.delete.setOnClickListener {
-            dialogs.confirm(activity.getString(R.string.category_settings_delete_title),
+            confirmation = dialogs.confirm(activity.getString(R.string.category_settings_delete_title),
                 activity.getString(R.string.category_settings_delete_body, category.name),
                 WorkspaceDialogs.Action(activity.getString(R.string.category_settings_delete), WorkspaceDialogs.Tone.DESTRUCTIVE) {
                     if (!isCurrent()) return@Action
@@ -170,6 +177,7 @@ internal class CategorySettingsDialog(
                             dialog.dismiss()
                             deleted()
                         }.onFailure { error ->
+                            if (sharing.showVerificationFailure(error, dialog::dismiss)) return@onFailure
                             showError(error.message ?: activity.getString(R.string.category_settings_delete_error))
                             updateActions()
                         }
@@ -183,18 +191,25 @@ internal class CategorySettingsDialog(
             if (event == Lifecycle.Event.ON_DESTROY) dialog.dismiss()
         }
         activity.lifecycle.addObserver(observer)
-        dialog.setOnDismissListener { activity.lifecycle.removeObserver(observer) }
+        dialog.setOnDismissListener {
+            activity.lifecycle.removeObserver(observer)
+            confirmation?.dismiss()
+            iconPicker?.dismiss()
+            if (open === dialog) open = null
+        }
         dialog.setCanceledOnTouchOutside(false)
         dialog.setOnShowListener {
             val width = (activity.resources.displayMetrics.widthPixels - dp(40)).coerceIn(1, dp(440))
             dialog.window?.apply {
                 setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
                 setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
-                setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                resizeForKeyboard()
             }
         }
         dialog.show()
+        open = dialog
         sharing.bindMembers(category, binding.memberSection, binding.share, ::isCurrent, changed, dialog::dismiss)
+        return dialog
     }
 
     private fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()

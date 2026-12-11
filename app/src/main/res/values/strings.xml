@@ -20,8 +20,12 @@
     <string name="password_hide">Ẩn mật khẩu</string>
     <string name="register_created">Tài khoản đã được tạo</string>
     <string name="verify_email_title">Xác minh email</string>
+    <string name="sharing_verification_required">Vui lòng xác minh email để sử dụng tính năng chia sẻ.</string>
+    <string name="sharing_verify_later">Để sau</string>
+    <string name="category_shared_locked">Danh mục dùng chung đang khóa</string>
+    <string name="task_editor_choose_category_again">Vui lòng chọn lại danh mục.</string>
     <string name="email_verified">Email đã được xác minh</string>
-    <string name="verification_instructions">Kiểm tra hộp thư %1$s và mở liên kết xác minh. Bạn vẫn có thể dùng chức năng offline khi chưa xác minh email.</string>
+    <string name="verification_instructions">Kiểm tra hộp thư %1$s và mở liên kết xác minh. Bạn vẫn có thể dùng các chức năng cá nhân khi chưa xác minh email.</string>
     <string name="verification_complete">Email %1$s đã được xác minh. Bạn có thể tiếp tục dùng ứng dụng.</string>
     <string name="verification_sent">Đã gửi email xác minh. Hãy kiểm tra cả mục thư rác.</string>
     <string name="verification_not_sent">Chưa gửi được email xác minh. Tài khoản vẫn đã được tạo; bạn có thể thử gửi lại.</string>
@@ -35,4 +39,5 @@
     <string name="home_all_tasks">Tất cả công việc</string>
     <string name="home_category_picker">Chọn danh mục. Đang hiển thị %1$s.</string>
     <string name="home_task_count">· %1$d công việc</string>
+    <string name="reminder_mark_complete">Đánh dấu hoàn thành</string>
 </resources>

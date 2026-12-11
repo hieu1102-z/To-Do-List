@@ -1,0 +1,15 @@
+<resources>
+    <item name="workspace_list_page" type="id" />
+    <item name="workspace_list_title" type="id" />
+
+    <string name="workspace_list_loading">Đang tải…</string>
+    <string name="workspace_invitations_empty">Không có lời mời đang chờ.</string>
+    <string name="workspace_invitation_inviter">Người mời: %1$s</string>
+    <string name="workspace_invitation_role">Quyền: %1$s</string>
+    <string name="workspace_invitation_expiry">Hạn phản hồi: %1$s</string>
+    <string name="workspace_invitation_accept">Đồng ý</string>
+    <string name="workspace_invitation_decline">Từ chối</string>
+    <string name="workspace_sync_issues_empty">Không có vấn đề đồng bộ.</string>
+    <string name="workspace_sync_issues_load_error">Không thể tải vấn đề đồng bộ.</string>
+    <string name="workspace_sync_issue_details">Chi tiết</string>
+</resources>

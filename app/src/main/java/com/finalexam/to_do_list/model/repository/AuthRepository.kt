@@ -22,7 +22,8 @@ class AuthRepository internal constructor(
     private val dispatch: (() -> Unit) -> Unit,
     private val elapsedTime: () -> Long = { SystemClock.elapsedRealtime() },
     private val onSignOut: (String) -> Unit = {},
-    private val onProfileChanged: (String) -> Unit = {}
+    private val onProfileChanged: (String) -> Unit = {},
+    private val onVerificationRefreshed: (String) -> Unit = {}
 ) {
     private class Attempt {
         val cancelled = AtomicBoolean(false)
@@ -142,11 +143,13 @@ class AuthRepository internal constructor(
                 } else executor.execute {
                     val saved = runCatching { profiles.cache(updated) }
                     dispatch {
-                        callback(when {
+                        val refreshed = when {
                             gateway.currentUser?.uid != current.uid -> Result.failure(AuthFailure.CANCELLED)
                             saved.isFailure -> Result.failure(AuthFailure.LOCAL_STORAGE)
                             else -> Result.success(updated)
-                        })
+                        }
+                        refreshed.onSuccess { onVerificationRefreshed(it.uid) }
+                        callback(refreshed)
                     }
                 }
             }, { callback(Result.failure(it as? AuthFailure ?: AuthFailure.UNKNOWN)) })
@@ -258,6 +261,9 @@ class AuthRepository internal constructor(
                     },
                     onProfileChanged = { uid ->
                         AccountSession.current(app)?.takeIf { it.uid == uid }?.let { WorkspaceSync.profileChanged(app, it) }
+                    },
+                    onVerificationRefreshed = { uid ->
+                        AccountSession.current(app)?.takeIf { it.uid == uid }?.let { WorkspaceSync.verificationUpdated(app, it) }
                     })
             }.also { instance = it }
         }

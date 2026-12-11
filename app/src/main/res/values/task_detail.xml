@@ -11,6 +11,9 @@
     <string name="task_detail_no_participant">Chưa ai nhận</string>
     <string name="task_detail_due">Đến hạn</string>
     <string name="task_detail_participant">Người nhận</string>
+    <string name="task_detail_participant_join">Nhận việc</string>
+    <string name="task_detail_participant_withdraw">Rút khỏi công việc</string>
+    <string name="task_detail_participant_error">Không thể cập nhật người nhận.</string>
     <string name="task_detail_error">Không thể lưu thay đổi. Vui lòng thử lại.</string>
     <string name="subtask_add_title">Thêm công việc con</string>
     <string name="subtask_name">Tên công việc con</string>

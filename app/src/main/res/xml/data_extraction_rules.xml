@@ -10,6 +10,7 @@
         <exclude domain="file" path="profile-avatar.jpg" />
         <exclude domain="sharedpref" path="account_session.xml" />
         <exclude domain="sharedpref" path="account_reminders.xml" />
+        <exclude domain="sharedpref" path="invitation_alerts.xml" />
         <exclude domain="sharedpref" path="notification_settings.xml" />
         <exclude domain="sharedpref" path="guest_profile.xml" />
         <!-- TODO: Use <include> and <exclude> to control what is backed up.
@@ -23,6 +24,7 @@
         <exclude domain="file" path="profile-avatar.jpg" />
         <exclude domain="sharedpref" path="account_session.xml" />
         <exclude domain="sharedpref" path="account_reminders.xml" />
+        <exclude domain="sharedpref" path="invitation_alerts.xml" />
         <exclude domain="sharedpref" path="notification_settings.xml" />
         <exclude domain="sharedpref" path="guest_profile.xml" />
     </device-transfer>

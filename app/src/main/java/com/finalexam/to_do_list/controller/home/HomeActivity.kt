@@ -3,14 +3,16 @@ package com.finalexam.to_do_list.controller.home
 import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Bitmap
-import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
 import android.text.Editable
@@ -28,10 +30,19 @@ import com.finalexam.to_do_list.model.local.relation.HomeTask
 import com.finalexam.to_do_list.model.local.relation.TrashTask
 import com.finalexam.to_do_list.model.repository.AuthRepository
 import com.finalexam.to_do_list.model.repository.*
+import androidx.annotation.DrawableRes
+import androidx.annotation.IdRes
+import androidx.annotation.StringRes
+import androidx.activity.viewModels
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import com.finalexam.to_do_list.MainActivity
 import com.finalexam.to_do_list.model.repository.AccountCache
 import com.finalexam.to_do_list.model.repository.AccountSession
@@ -39,23 +50,30 @@ import com.finalexam.to_do_list.util.TaskFilter
 import com.finalexam.to_do_list.util.includesHomeTask
 import com.finalexam.to_do_list.util.TaskDefaults
 import com.finalexam.to_do_list.view.ChipFlowLayout
+import com.finalexam.to_do_list.view.setCompletedTitleStyle
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Calendar
 import java.util.Locale
+import kotlin.coroutines.resume
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.OnBackPressedCallback
+import com.finalexam.to_do_list.notification.InvitationNotificationIntent
+import com.finalexam.to_do_list.notification.InvitationNotifications
 import com.finalexam.to_do_list.notification.NotificationHelper
 import android.widget.Toast
 import com.finalexam.to_do_list.notification.NotificationPreferences
+import com.finalexam.to_do_list.notification.ReminderNotificationIntents
+import com.finalexam.to_do_list.notification.TaskReminderScheduler
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 
 open class HomeActivity : WorkspaceActivity() {
     private lateinit var binding: ActivityHomeBinding
@@ -67,21 +85,33 @@ open class HomeActivity : WorkspaceActivity() {
     private var categoryLabel: String? = null
     private var categoryWritable = true
     private var categoryOptions = emptyList<WorkspaceCategory>()
+    private var lockedCategoryIds = emptySet<String>()
+    private var verifiedForContent = false
     private val workspaceDialogs by lazy { WorkspaceDialogs(this) }
     private val sharing by lazy { SharingDialogs(this, repository, workspaceDialogs) }
     private val categorySettings by lazy { CategorySettingsDialog(this, repository, workspaceDialogs, sharing) }
+    private val workspaceInvitations by viewModels<WorkspaceInvitations>()
+    private val workspacePages = MutableStateFlow<OpenWorkspacePage?>(null)
+    private val workspacePage get() = workspacePages.value
     private var selectedDate: LocalDate? = null
     private var selectedNavigation = 0
     private var calendarRefresh: (() -> Unit)? = null
     private var categoryFormOpen = false
     private var profileEditorOpen = false
     private var trashRefresh: TrashRefresh? = null
-    private var notificationPageOpen = false
+    private var reminderRefresh: (() -> Unit)? = null
+    private var reminderCount = 0
+    private var invitationCount = 0
+    private var conflictCount = 0
     private var searchPageOpen = false
     private var returnFromNotification: (() -> Unit)? = null
     private var searchRefresh: (() -> Unit)? = null
     private var profileAvatarImage: ImageView? = null
     private var session: AccountSession? = null
+    private var pendingReminderIntent: Intent? = null
+    private var pendingInvitationUid: String? = null
+    private var taskDetailDialog: TaskDetailDialog.OpenDialog? = null
+    private val categoryDialogs = mutableMapOf<AlertDialog, String>()
     private val profileAvatarPicker = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) saveAvatar { file ->
             checkNotNull(contentResolver.openInputStream(uri)).use { source ->
@@ -128,6 +158,8 @@ open class HomeActivity : WorkspaceActivity() {
             ActivityResultContracts.RequestPermission()
         ) { isGranted ->
             if (isGranted) {
+                session?.takeIf { ::repository.isInitialized && AccountSession.current(this) === it }
+                    ?.let { WorkspaceSync.refreshInvitationNotifications(this, it) }
                 Toast.makeText(
                     this,
                     "Đã bật quyền thông báo!",
@@ -150,13 +182,22 @@ open class HomeActivity : WorkspaceActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        session = AccountSession.current(this)
-        if (session == null) { openEntrance(); return }
+        pendingReminderIntent = if (savedInstanceState?.containsKey(STATE_PENDING_REMINDER_URI) == true) {
+            savedInstanceState.getString(STATE_PENDING_REMINDER_URI)?.let { Intent(Intent.ACTION_VIEW, Uri.parse(it)) }
+        } else {
+            intent.takeIf { ReminderNotificationIntents.taskTarget(it) != null }
+        }
+        pendingInvitationUid = if (savedInstanceState == null) InvitationNotificationIntent.targetUid(intent)
+            else savedInstanceState.getString(STATE_PENDING_INVITATION_UID)
+        val savedPageUid = savedInstanceState?.getString(STATE_WORKSPACE_PAGE_UID)
+        session = AccountSession.current(this) ?: (pendingInvitationUid ?: savedPageUid)?.let { AccountSession.restore(this) }
+        if (session == null) { openEntrance(pendingReminderIntent); return }
         binding = ActivityHomeBinding.inflate(layoutInflater)
         setContentView(binding.root)
         applyInsets(binding.root)
         repository = UnifiedTaskRepository.get(this)
         auth = AuthRepository.get(this)
+        verifiedForContent = auth.user?.emailVerified == true
 
         NotificationHelper.createChannel(this)
         requestNotificationPermission()
@@ -166,18 +207,9 @@ open class HomeActivity : WorkspaceActivity() {
         category = savedInstanceState?.getString("category")?.let {
             CategoryRef(WorkspaceRef(savedInstanceState.getString("categoryUid")), it)
         }
-        categoryLabel = savedInstanceState?.getString("categoryLabel")
         categoryWritable = savedInstanceState?.getBoolean("categoryWritable", true) ?: true
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                WorkspaceSync.changes.collect {
-                    if (isFinishing || isDestroyed || AccountSession.current(this@HomeActivity) !== session) return@collect
-                    trashRefresh?.refresh()
-                    refreshTasks()
-                    if (selectedNavigation == 2 && !categoryFormOpen) selectCategory()
-                }
-            }
-        }
+        val current = checkNotNull(session)
+        observeBadgeSources(current)
         selectedDate = savedInstanceState?.getString("selectedDate")?.let(LocalDate::parse)
         selectedNavigation = savedInstanceState?.getInt("navigation") ?: 0
         binding.addTask.setOnClickListener { editTask(null) }
@@ -188,15 +220,13 @@ open class HomeActivity : WorkspaceActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { render() }
             override fun afterTextChanged(s: Editable?) {}
         })
-        binding.notifications.setOnClickListener {
-
-            openNotificationPage { showHomeScreen() }
-        }
+        binding.notifications.setOnClickListener { openNotificationPage { showHomeScreen() } }
         binding.empty.setOnClickListener { if (failed) reload() }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
-                    notificationPageOpen -> { notificationPageOpen = false; returnFromNotification?.invoke() ?: showHomeScreen() }
+                    workspacePage != null -> showPersonalScreen()
+                    reminderRefresh != null -> closeNotificationPage()
                     searchPageOpen -> { searchPageOpen = false; showHomeScreen() }
                     profileEditorOpen -> { profileEditorOpen = false; showPersonalScreen() }
                     trashRefresh != null -> showPersonalScreen()
@@ -206,18 +236,62 @@ open class HomeActivity : WorkspaceActivity() {
                 }
             }
         })
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                workspacePages.collectLatest { page ->
+                    if (page == null) return@collectLatest
+                    val isCurrent = {
+                        workspacePage === page && isCurrentSession(current) &&
+                            lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                    }
+                    when (page.destination) {
+                        WorkspacePage.INVITATIONS -> displayInvitations(page.view, current, isCurrent)
+                        WorkspacePage.SYNC_ISSUES -> displaySyncIssues(page, isCurrent)
+                    }
+                }
+            }
+        }
         render()
+        if (savedPageUid != null && savedPageUid == session?.uid) {
+            WorkspacePage.entries.firstOrNull { it.name == savedInstanceState?.getString(STATE_WORKSPACE_PAGE) }
+                ?.let { destination ->
+                    openWorkspacePage(destination)
+                    if (workspacePage == null) showPersonalScreen()
+                }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val invitationUid = InvitationNotificationIntent.targetUid(intent)
+        if (invitationUid != null) {
+            if (invitationUid != session?.uid) return
+            pendingInvitationUid = invitationUid
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) openInvitationInbox()
+            return
+        }
+        if (ReminderNotificationIntents.taskTarget(intent) == null) return
+        setIntent(intent)
+        pendingReminderIntent = intent
+        if (::repository.isInitialized && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) reload()
     }
 
     override fun onResume() {
         super.onResume()
-        if (!isFinishing && (session == null || AccountSession.current(this) !== session)) { openEntrance(); return }
+        if (isFinishing) return
+        if (session == null || AccountSession.current(this) !== session) {
+            closeWorkspacePage()
+            openEntrance(pendingReminderIntent)
+            return
+        }
 
         if (::repository.isInitialized) {
-            updateNotificationBadge()
+            refreshReminderInbox()
+            updateExactReminderStatus()
             auth.refreshProfile()
             repository.start()
             reload()
+            openInvitationInbox()
         }
     }
 
@@ -225,20 +299,210 @@ open class HomeActivity : WorkspaceActivity() {
         outState.putString("taskFilter", filter.name)
         outState.putString("category", category?.id)
         outState.putString("categoryUid", category?.workspace?.uid)
-        outState.putString("categoryLabel", categoryLabel)
         outState.putBoolean("categoryWritable", categoryWritable)
         outState.putString("selectedDate", selectedDate?.toString())
         outState.putInt("navigation", selectedNavigation)
+        outState.putString(STATE_PENDING_REMINDER_URI, pendingReminderIntent?.dataString)
+        outState.putString(STATE_PENDING_INVITATION_UID, pendingInvitationUid)
+        workspacePage?.let {
+            outState.putString(STATE_WORKSPACE_PAGE, it.destination.name)
+            outState.putString(STATE_WORKSPACE_PAGE_UID, session?.uid)
+        }
         super.onSaveInstanceState(outState)
     }
 
-    private fun updateNotificationBadge() {
-        binding.notificationBadge.visibility =
-            if (NotificationPreferences.hasUnreadNotification(this)) {
-                View.VISIBLE
-            } else {
-                View.GONE
+    override fun onDestroy() {
+        closeWorkspacePage()
+        super.onDestroy()
+    }
+
+    private fun openInvitationInbox() {
+        val uid = pendingInvitationUid ?: return
+        pendingInvitationUid = null
+        val current = session ?: return
+        if (current.uid == uid && isCurrentSession(current)) openWorkspacePage(WorkspacePage.INVITATIONS)
+    }
+
+    private fun isCurrentSession(expected: AccountSession): Boolean =
+        !isFinishing && !isDestroyed && AccountSession.current(this) === expected
+
+    private enum class WorkspacePage(@get:StringRes val title: Int, @get:StringRes val empty: Int) {
+        INVITATIONS(R.string.invitation_notification_channel, R.string.workspace_invitations_empty),
+        SYNC_ISSUES(R.string.sync_conflict_list_title, R.string.workspace_sync_issues_empty)
+    }
+
+    private class OpenWorkspacePage(
+        val destination: WorkspacePage,
+        val view: WorkspaceListPage,
+        val syncReloads: MutableStateFlow<Long>
+    ) {
+        fun refreshSyncIssues() { syncReloads.value++ }
+    }
+
+    private fun openWorkspacePage(destination: WorkspacePage) {
+        val current = session?.takeIf(::isCurrentSession) ?: return
+        if (workspacePage?.destination == destination) return
+        if (destination == WorkspacePage.INVITATIONS && !sharing.requireVerified()) return
+        closeWorkspacePage()
+        taskDetailDialog?.dialog?.dismiss()
+        categorySettings.dismiss()
+        categoryDialogs.keys.toList().forEach { it.dismiss() }
+        categoryDialogs.clear()
+        reminderRefresh = null
+        returnFromNotification = null
+        trashRefresh = null
+        calendarRefresh = null
+        searchRefresh = null
+        searchPageOpen = false
+        profileEditorOpen = false
+        categoryFormOpen = false
+        selectedNavigation = 3
+
+        val syncReloads = MutableStateFlow(0L)
+        val view = WorkspaceListPage(this, destination.title, destination.empty, ::showPersonalScreen) {
+            if (destination == WorkspacePage.INVITATIONS) workspaceInvitations.retry(current)
+            else syncReloads.value++
+        }
+        showScreenWithNavigation(view, selectedNavigation, includeTopInset = true)
+        view.render(loading = true)
+        workspacePages.value = OpenWorkspacePage(destination, view, syncReloads)
+    }
+
+    private fun closeWorkspacePage() {
+        val previous = workspacePage ?: return
+        workspacePages.value = null
+        if (previous.destination == WorkspacePage.SYNC_ISSUES) sharing.closeSyncIssue()
+    }
+
+    private suspend fun displayInvitations(view: WorkspaceListPage, current: AccountSession, isCurrent: () -> Boolean) {
+        val dateFormat = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm").withZone(zone)
+        workspaceInvitations.state(current).collect { state ->
+            if (!isCurrent()) return@collect
+            if (state.verificationRequired) {
+                showPersonalScreen()
+                sharing.showVerificationRequired()
+                return@collect
             }
+            val cards = state.cards.map { invitation ->
+                fun respond(accept: Boolean) {
+                    if (isCurrent()) workspaceInvitations.respond(current, invitation.id, accept)
+                }
+                WorkspaceCard(invitation.category, listOf(
+                    getString(R.string.workspace_invitation_inviter, invitation.inviter),
+                    getString(R.string.workspace_invitation_role, invitation.role),
+                    getString(R.string.workspace_invitation_expiry, dateFormat.format(Instant.ofEpochMilli(invitation.expiresAt)))
+                ), listOf(
+                    WorkspaceCardAction(getString(R.string.workspace_invitation_accept), emphasized = true,
+                        enabled = !invitation.busy) { respond(true) },
+                    WorkspaceCardAction(getString(R.string.workspace_invitation_decline), enabled = !invitation.busy) { respond(false) }
+                ), error = invitation.error)
+            }
+            view.render(cards, state.loading, state.error, state.message)
+        }
+    }
+
+    private suspend fun displaySyncIssues(page: OpenWorkspacePage, isCurrent: () -> Boolean) {
+        WorkspaceSync.changes.combine(page.syncReloads) { _, _ -> Unit }.collectLatest {
+            if (!isCurrent()) return@collectLatest
+            val result = suspendCancellableCoroutine<Result<List<SyncIssueCard>>> { continuation ->
+                sharing.loadSyncIssues { continuation.resume(it) }
+            }
+            if (!isCurrent()) return@collectLatest
+            result.fold({ issues ->
+                page.view.render(issues.map { issue ->
+                    val actions = if (issue.canResolve) listOf(WorkspaceCardAction(getString(R.string.workspace_sync_issue_details)) {
+                        if (isCurrent()) sharing.showSyncIssue(issue, isCurrent, page::refreshSyncIssues)
+                    }) else emptyList()
+                    WorkspaceCard(issue.title, listOf(issue.category, issue.reason), actions)
+                })
+            }, { page.view.render(error = getString(R.string.workspace_sync_issues_load_error)) })
+        }
+    }
+
+    private fun observeBadgeSources(current: AccountSession) = lifecycleScope.launch {
+        repeatOnLifecycle(Lifecycle.State.STARTED) {
+            launch {
+                WorkspaceSync.changes.collect {
+                    if (!isCurrentSession(current)) return@collect
+                    trashRefresh?.refresh()
+                    refreshTasks()
+                    repository.conflictCount { result ->
+                        if (isCurrentSession(current)) result.onSuccess {
+                            conflictCount = it
+                            renderBadgeViews()
+                        }
+                    }
+                }
+            }
+            launch {
+                WorkspaceSync.pendingInvitationExpiries(this@HomeActivity, current).collectLatest { expiries ->
+                    while (isCurrentSession(current)) {
+                        val now = System.currentTimeMillis()
+                        val active = expiries.values.filter { it > now }
+                        invitationCount = active.size
+                        renderBadgeViews()
+                        val nextExpiry = active.minOrNull() ?: break
+                        delay(nextExpiry - now)
+                    }
+                }
+            }
+            launch {
+                while (isCurrentSession(current)) {
+                    val now = System.currentTimeMillis()
+                    val currentZone = zone
+                    val tomorrow = Instant.ofEpochMilli(now).atZone(currentZone).toLocalDate().plusDays(1)
+                    delay(tomorrow.atStartOfDay(currentZone).toInstant().toEpochMilli() - now)
+                    if (isCurrentSession(current)) refreshReminderInbox()
+                }
+            }
+        }
+    }
+
+    private fun reminderInbox(now: Long = System.currentTimeMillis()): List<HomeTask> =
+        eligibleReminders(tasks, NotificationPreferences.dismissedReminders(this), now, zone)
+
+    private fun refreshReminderInbox() {
+        reminderRefresh?.invoke() ?: updateReminderCount(reminderInbox())
+    }
+
+    private fun updateReminderCount(reminders: List<HomeTask>, markSeen: Boolean = false) {
+        val current = session?.takeIf(::isCurrentSession) ?: return
+        if (markSeen && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            NotificationPreferences.markRemindersSeen(this, current.uid, reminders)
+        }
+        reminderCount = NotificationPreferences.unseenReminderCount(this, current.uid, reminders)
+        renderBadgeViews()
+    }
+
+    private fun renderBadgeViews() {
+        renderBadge(binding.notificationBadge, binding.notifications, reminderCount, R.string.badge_unseen_reminders)
+        findViewById<View>(R.id.personalNavigation)?.let { item ->
+            renderBadge(
+                item.findViewById(R.id.personalNavigationBadge), item,
+                reminderCount + invitationCount + conflictCount, R.string.badge_personal_total
+            )
+        }
+        renderPersonalRowBadge(R.id.personalReminderBadge, reminderCount, R.string.badge_unseen_reminders)
+        renderPersonalRowBadge(R.id.personalInvitationBadge, invitationCount, R.string.badge_pending_invitations)
+        renderPersonalRowBadge(R.id.personalConflictBadge, conflictCount, R.string.badge_sync_conflicts)
+    }
+
+    private fun renderPersonalRowBadge(@IdRes id: Int, count: Int, @StringRes description: Int) {
+        val badge = findViewById<TextView>(id) ?: return
+        renderBadge(badge, badge.parent as View, count, description)
+    }
+
+    private fun newCountBadge(@IdRes id: Int): TextView =
+        TextView(this, null, 0, R.style.CountBadge).apply { this.id = id }
+
+    private fun renderBadge(badge: TextView, owner: View, count: Int, @StringRes description: Int) {
+        badge.visibility = if (count > 0) View.VISIBLE else View.GONE
+        badge.text = when {
+            count > 99 -> getString(R.string.badge_overflow)
+            count > 0 -> getString(R.string.badge_count, count)
+            else -> null
+        }
+        ViewCompat.setStateDescription(owner, if (count > 0) getString(description, count) else null)
     }
 
     private fun requestNotificationPermission() {
@@ -254,20 +518,90 @@ open class HomeActivity : WorkspaceActivity() {
         }
     }
 
+    private fun updateExactReminderStatus() {
+        val status = findViewById<TextView>(R.id.exact_reminder_status) ?: return
+        status.setText(
+            if (TaskReminderScheduler.canScheduleExactAlarms(this)) R.string.exact_reminder_allowed
+            else R.string.exact_reminder_delayed
+        )
+    }
+
+    private fun openExactReminderSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val appUri = Uri.fromParts("package", packageName, null)
+        try {
+            startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, appUri))
+        } catch (_: ActivityNotFoundException) {
+            toast(getString(R.string.exact_reminder_settings_unavailable))
+        }
+    }
+
     private fun reload() {
         loading = true
         failed = false
+        val reminderRequest = pendingReminderIntent
         repository.loadHome { result ->
-            if (isFinishing || isDestroyed) return@loadHome
+            if (isFinishing || isDestroyed || AccountSession.current(this) !== session) return@loadHome
             loading = false
             result.fold(::applyHomeContent, { failed = true; toast("Không thể đọc dữ liệu. Chạm thông báo để thử lại.") })
-            render()
+            renderCurrentTasks()
+            if (reminderRequest != null && pendingReminderIntent === reminderRequest &&
+                lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                result.onSuccess {
+                    pendingReminderIntent = null
+                    openReminderTask(reminderRequest, it.tasks)
+                }
+            }
+        }
+    }
+
+    private fun openReminderTask(request: Intent, tasks: List<HomeTask>) {
+        val target = ReminderNotificationIntents.taskTarget(request) ?: return
+        val current = session
+        if (target.uid != current?.uid) {
+            toast(getString(R.string.reminder_task_unavailable))
+            return
+        }
+        val task = tasks.firstOrNull { it.id == target.taskId && it.workspaceUid == target.uid }
+        if (task != null) {
+            showTaskDetail(task)
+            return
+        }
+        repository.lockedReminderTask(target.taskId) { result ->
+            if (isFinishing || isDestroyed || pendingReminderIntent != null || AccountSession.current(this) !== current) {
+                return@lockedReminderTask
+            }
+            if (result.getOrDefault(false)) sharing.showVerificationRequired()
+            else toast(getString(R.string.reminder_task_unavailable))
         }
     }
 
     private fun applyHomeContent(content: HomeContent) {
+        val newLocks = content.lockedCategoryIds.any { it !in lockedCategoryIds }
+        lockedCategoryIds = content.lockedCategoryIds
+        val verified = auth.user?.emailVerified == true
+        val lostVerification = verifiedForContent && !verified
+        if (lostVerification) categorySettings.dismiss()
+        verifiedForContent = verified
+        sharing.dismissProtectedContent(lockedCategoryIds)
+        val page = workspacePage
+        when (page?.destination) {
+            WorkspacePage.INVITATIONS -> if (!verified) showPersonalScreen()
+            WorkspacePage.SYNC_ISSUES -> if (newLocks || lostVerification) {
+                sharing.closeSyncIssue()
+                page.view.render(loading = true)
+                page.refreshSyncIssues()
+            }
+            null -> Unit
+        }
+        categoryDialogs.entries.removeAll { (dialog, cid) ->
+            if (cid in lockedCategoryIds) dialog.dismiss()
+            !dialog.isShowing
+        }
         tasks = content.tasks
+        taskDetailDialog?.refresh(tasks, lockedCategoryIds)
         updateCategoryOptions(content.categories)
+        refreshReminderInbox()
     }
 
     private fun updateCategoryOptions(options: List<WorkspaceCategory>) {
@@ -293,6 +627,7 @@ open class HomeActivity : WorkspaceActivity() {
         popup.menu.setGroupCheckable(0, true, true)
         popup.setOnMenuItemClickListener { item ->
             val selected = options.getOrNull(item.itemId - 1)?.ref
+            if (selected != null && !requireCategoryAccess(selected.id)) return@setOnMenuItemClickListener true
             selectHomeCategory(categoryOptions.firstOrNull { it.ref == selected })
             render()
             true
@@ -349,7 +684,8 @@ open class HomeActivity : WorkspaceActivity() {
             else -> "Chưa có công việc nào.\nNhấn + để bắt đầu ngày của bạn."
         }
         binding.addTask.isEnabled = !loading && !failed
-        buildNavigation()
+        populateNavigation(binding.navigation, selectedNavigation, -1)
+        renderBadgeViews()
     }
 
     private fun addRow(task: HomeTask) {
@@ -370,9 +706,7 @@ open class HomeActivity : WorkspaceActivity() {
         }
         row.addView(check, LinearLayout.LayoutParams(dp(40), dp(48)))
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, 0) }
-        content.addView(label(task.title, 14f, ink, true).apply {
-            if (task.done) paintFlags = paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
-        })
+        content.addView(taskTitleLabel(task, 14f))
         content.addView(label(taskMeta(task), 11f, muted).apply { setPadding(0, dp(7), 0, dp(7)) })
         val badgeColor = when (task.priority) { 3 -> 0xFFFCE9EC.toInt(); 1 -> 0xFFE6F3EC.toInt(); else -> 0xFFFFF2D8.toInt() }
         val badge = label(when (task.priority) { 3 -> "Cao"; 1 -> "Thấp"; else -> "Trung bình" }, 10f,
@@ -394,24 +728,47 @@ open class HomeActivity : WorkspaceActivity() {
         return listOf(due, task.category, "${task.sourceIcon} ${task.syncLabel}").filter { it.isNotBlank() }.joinToString(" · ")
     }
 
-    private fun buildNavigation() {
-        binding.navigation.removeAllViews()
+    private fun populateNavigation(bar: LinearLayout, selected: Int, itemHeight: Int) {
+        bar.removeAllViews()
         listOf("Trang chủ" to R.drawable.ic_home, "Lịch" to R.drawable.ic_calendar, "Danh mục" to R.drawable.ic_grid, "Cá nhân" to R.drawable.ic_person).forEachIndexed { index, (name, icon) ->
+            val tint = if (selected == index) brand else muted
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-                contentDescription = name; isClickable = true; isFocusable = true; isSelected = selectedNavigation == index
+                contentDescription = name; isClickable = true; isFocusable = true; isSelected = selected == index
                 setOnClickListener {
+                    val leavingWorkspacePage = workspacePage != null
+                    closeWorkspacePage()
+                    reminderRefresh = null
+                    returnFromNotification = null
                     when (index) {
                         0 -> showHomeScreen()
                         1 -> selectCalendarDate()
-                        2 -> selectCategory()
+                        2 -> {
+                            if (leavingWorkspacePage) showCategoryScreen(categoryOptions)
+                            selectCategory()
+                        }
                         3 -> showPersonalScreen()
                     }
                 }
             }
-            item.addView(ImageView(this).apply { setImageResource(icon); imageTintList = ColorStateList.valueOf(if (selectedNavigation == index) brand else muted) }, LinearLayout.LayoutParams(dp(22), dp(22)))
-            item.addView(label(name, 10f, if (selectedNavigation == index) brand else muted).apply { gravity = Gravity.CENTER; setPadding(0, dp(5), 0, 0) })
-            binding.navigation.addView(item, LinearLayout.LayoutParams(0, -1, 1f))
+            val iconView = ImageView(this).apply {
+                setImageResource(icon)
+                imageTintList = ColorStateList.valueOf(tint)
+            }
+            if (icon == R.drawable.ic_person) {
+                item.id = R.id.personalNavigation
+                val iconFrame = FrameLayout(this)
+                iconFrame.addView(iconView, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+                iconFrame.addView(
+                    newCountBadge(R.id.personalNavigationBadge),
+                    FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END)
+                )
+                item.addView(iconFrame, LinearLayout.LayoutParams(dp(54), dp(22)))
+            } else {
+                item.addView(iconView, LinearLayout.LayoutParams(dp(22), dp(22)))
+            }
+            item.addView(label(name, 10f, tint).apply { gravity = Gravity.CENTER; setPadding(0, dp(5), 0, 0) })
+            bar.addView(item, LinearLayout.LayoutParams(0, itemHeight, 1f))
         }
     }
 
@@ -420,6 +777,7 @@ open class HomeActivity : WorkspaceActivity() {
     }
 
     private fun showHomeScreen(item: WorkspaceCategory? = null) {
+        if (item != null && !requireCategoryAccess(item.ref.id, item.role != "OWNER")) return
         selectedNavigation = 0
         trashRefresh = null
         selectHomeCategory(item)
@@ -540,14 +898,14 @@ open class HomeActivity : WorkspaceActivity() {
                     setOnClickListener {
                         isEnabled = false
                         repository.toggle(task) { result ->
-                            if (result.isFailure) showTaskUpdateError(task)
+                            if (result.isFailure) showTaskUpdateError(task, result.exceptionOrNull())
                             refreshTasks()
                         }
                     }
                 }
                 card.addView(check, LinearLayout.LayoutParams(dp(40), dp(40)))
                 val details = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(2), 0, 0) }
-                details.addView(label(task.title, 15f, ink, true))
+                details.addView(taskTitleLabel(task, 15f))
                 val dueLabel = task.dueAt?.let { Instant.ofEpochMilli(it).atZone(zone).format(DateTimeFormatter.ofPattern("dd/MM, HH:mm")) } ?: "Không có hạn"
                 details.addView(label(listOf(dueLabel, task.category, "${task.sourceIcon} ${task.syncLabel}").filter { it.isNotBlank() }.joinToString(" · "), 12f, if (overdue) Color.rgb(205, 72, 85) else muted).apply { setPadding(0, dp(9), 0, dp(8)) })
                 val badges = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -606,10 +964,24 @@ open class HomeActivity : WorkspaceActivity() {
         }
         val monthTitle = label("", 21f, ink, true)
         monthRow.addView(monthTitle, LinearLayout.LayoutParams(0, -2, 1f))
-        val previousMonth = TextView(this).apply { text = "‹"; textSize = 30f; gravity = Gravity.CENTER; setTextColor(muted) }
-        val nextMonth = TextView(this).apply { text = "›"; textSize = 30f; gravity = Gravity.CENTER; setTextColor(muted) }
-        monthRow.addView(previousMonth, LinearLayout.LayoutParams(dp(42), dp(42)))
-        monthRow.addView(nextMonth, LinearLayout.LayoutParams(dp(42), dp(42)))
+        val previousWeek = TextView(this).apply {
+            text = "‹"
+            textSize = 30f
+            gravity = Gravity.CENTER
+            setTextColor(muted)
+            contentDescription = "Tuần trước"
+            isFocusable = true
+        }
+        val nextWeek = TextView(this).apply {
+            text = "›"
+            textSize = 30f
+            gravity = Gravity.CENTER
+            setTextColor(muted)
+            contentDescription = "Tuần sau"
+            isFocusable = true
+        }
+        monthRow.addView(previousWeek, LinearLayout.LayoutParams(dp(42), dp(42)))
+        monthRow.addView(nextWeek, LinearLayout.LayoutParams(dp(42), dp(42)))
         content.addView(monthRow)
 
         val weekStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
@@ -672,7 +1044,7 @@ open class HomeActivity : WorkspaceActivity() {
                         setOnClickListener {
                             isEnabled = false
                             repository.toggle(task) { result ->
-                                if (result.isFailure) showTaskUpdateError(task)
+                                if (result.isFailure) showTaskUpdateError(task, result.exceptionOrNull())
                                 repository.load { loaded ->
                                     loaded.onSuccess { tasks = it; render(); renderCalendar() }
                                 }
@@ -681,7 +1053,7 @@ open class HomeActivity : WorkspaceActivity() {
                     }
                     card.addView(check, LinearLayout.LayoutParams(dp(38), dp(40)))
                     val details = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(2), 0, 0) }
-                    details.addView(label(task.title, 15f, ink, true))
+                    details.addView(taskTitleLabel(task, 15f))
                     details.addView(label(listOf(selected.format(DateTimeFormatter.ofPattern("dd/MM")), task.category).filter { it.isNotBlank() }.joinToString(" · "), 12f, muted).apply { setPadding(0, dp(8), 0, dp(8)) })
                     val (badgeColor, badgeText) = when (task.priority) {
                         3 -> Color.rgb(252, 233, 236) to Color.rgb(190, 66, 82)
@@ -697,8 +1069,14 @@ open class HomeActivity : WorkspaceActivity() {
                 }
             }
         }
-        previousMonth.setOnClickListener { selectedDate = (selectedDate ?: LocalDate.now(zone)).minusMonths(1); renderCalendar() }
-        nextMonth.setOnClickListener { selectedDate = (selectedDate ?: LocalDate.now(zone)).plusMonths(1); renderCalendar() }
+        previousWeek.setOnClickListener {
+            selectedDate = (selectedDate ?: LocalDate.now(zone)).minusWeeks(1)
+            renderCalendar()
+        }
+        nextWeek.setOnClickListener {
+            selectedDate = (selectedDate ?: LocalDate.now(zone)).plusWeeks(1)
+            renderCalendar()
+        }
         calendarRefresh = { renderCalendar() }
         renderCalendar()
         showScreenWithNavigation(root, 1)
@@ -707,15 +1085,18 @@ open class HomeActivity : WorkspaceActivity() {
     private fun selectCategory() {
         selectedNavigation = 2
         calendarRefresh = null
-        repository.categories { result ->
-            if (isFinishing || isDestroyed || selectedNavigation != 2 || categoryFormOpen) return@categories
-            result.onSuccess { showCategoryScreen(it) }
+        repository.loadHome { result ->
+            if (isFinishing || isDestroyed || selectedNavigation != 2 || categoryFormOpen ||
+                AccountSession.current(this) !== session) return@loadHome
+            result.onSuccess {
+                applyHomeContent(it)
+                showCategoryScreen(it.categories)
+            }
                 .onFailure { toast("Không thể tải danh mục.") }
         }
     }
 
     private fun showCategoryScreen(names: List<WorkspaceCategory>) {
-        updateCategoryOptions(names)
         val bg = Color.rgb(246, 247, 251); val white = Color.WHITE
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg) }
         val scroll = ScrollView(this)
@@ -731,6 +1112,16 @@ open class HomeActivity : WorkspaceActivity() {
         content.addView(label("${names.size} danh mục · ${tasks.size} công việc", 14f, muted).apply {
             setPadding(0, dp(24), 0, dp(26))
         })
+        if (lockedCategoryIds.isNotEmpty()) {
+            content.addView(Button(this).apply {
+                setText(R.string.category_shared_locked)
+                isAllCaps = false
+                setTextColor(brand)
+                background = rounded(white, 18, Color.rgb(218, 222, 234))
+                minHeight = dp(48)
+                setOnClickListener { sharing.showVerificationRequired() }
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        }
         val grid = android.widget.GridLayout(this).apply { columnCount = 2; useDefaultMargins = false }
         names.forEachIndexed { index, item ->
             val name = item.name
@@ -793,20 +1184,12 @@ open class HomeActivity : WorkspaceActivity() {
 
     private fun HomeTask.categoryRef() = CategoryRef(WorkspaceRef(workspaceUid), categoryId)
 
-    private fun HomeTask.reminderKey(): String {
-        val ref = TaskRef(WorkspaceRef(workspaceUid), id)
-        return "${ref.workspace.uid}/${ref.id}"
-    }
-
     private fun showCategoryActions(item: WorkspaceCategory) {
-        fun refreshCategories() {
-            refreshTasks()
-            if (selectedNavigation == 2 && !categoryFormOpen) selectCategory()
-        }
-        categorySettings.show(item, ::refreshCategories) {
+        if (!requireCategoryAccess(item.ref.id, item.role != "OWNER")) return
+        categorySettings.show(item, ::refreshTasks) {
             if (category == item.ref) selectHomeCategory(null)
-            refreshCategories()
-        }
+            refreshTasks()
+        }?.let { categoryDialogs[it] = item.ref.id }
     }
 
     private fun showAddCategoryScreen() {
@@ -875,24 +1258,11 @@ open class HomeActivity : WorkspaceActivity() {
 
     private fun showScreenWithNavigation(root: LinearLayout, selected: Int, includeTopInset: Boolean = false) {
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setBackgroundColor(Color.WHITE); setPadding(0, dp(8), 0, dp(8)) }
-        listOf("Trang chủ" to R.drawable.ic_home, "Lịch" to R.drawable.ic_calendar, "Danh mục" to R.drawable.ic_grid, "Cá nhân" to R.drawable.ic_person).forEachIndexed { index, pair ->
-            val item = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; isClickable = true; isFocusable = true; setOnClickListener { notificationPageOpen = false; returnFromNotification = null; when(index) { 0 -> showHomeScreen(); 1 -> selectCalendarDate(); 2 -> selectCategory(); 3 -> showPersonalScreen() } } }
-            item.addView(ImageView(this).apply { setImageResource(pair.second); imageTintList = ColorStateList.valueOf(if(index == selected) brand else muted) }, LinearLayout.LayoutParams(dp(22), dp(22)))
-            item.addView(label(pair.first, 10f, if(index == selected) brand else muted).apply { gravity = Gravity.CENTER; setPadding(0, dp(5), 0, 0) })
-            bar.addView(item, LinearLayout.LayoutParams(0, dp(56), 1f))
-        }
+        populateNavigation(bar, selected, dp(56))
         root.addView(bar)
         setContentView(root)
         applyInsets(root, includeTop = includeTopInset)
-    }
-
-    private fun requireSharingAccount() {
-        if (!WorkspaceSync.configured) return sharing.showBackendUnavailable()
-        workspaceDialogs.choices("Chia sẻ danh mục", listOf(
-            "Danh mục" to { selectCategory() },
-            "Lời mời danh mục" to { sharing.invitations() },
-            "Vấn đề đồng bộ" to { sharing.conflicts(::refreshTasks) }
-        ))
+        renderBadgeViews()
     }
 
     private fun signOutWorkspace() {
@@ -900,37 +1270,54 @@ open class HomeActivity : WorkspaceActivity() {
         openEntrance()
     }
 
-    private fun openEntrance() {
-        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+    private fun openEntrance(reminderRequest: Intent? = null) {
+        val next = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        if (reminderRequest != null) next.setAction(reminderRequest.action).setData(reminderRequest.data)
+        startActivity(next)
         finish()
     }
 
     private fun showTaskDetail(task: HomeTask) {
-        TaskDetailDialog.show(this, task, repository,
-            onEdit = { editTask(task) },
-            onDelete = { dialog -> confirmDelete(task) { dialog.dismiss() } },
-            onChanged = { refreshTasks() })
+        if (!requireCategoryAccess(task.categoryId, task.isCategoryShared)) return
+        taskDetailDialog?.dialog?.dismiss()
+        taskDetailDialog = TaskDetailDialog.show(this, task, repository,
+            onEdit = ::editTask,
+            onDelete = { dialog, current -> confirmDelete(current) { dialog.dismiss() } },
+            onChanged = { refreshTasks() },
+            onVerificationRequired = sharing::showVerificationRequired,
+            onDismissed = { if (taskDetailDialog?.dialog === it) taskDetailDialog = null })
+    }
+
+    private fun requireCategoryAccess(categoryId: String, knownShared: Boolean = false): Boolean {
+        if (categoryId in lockedCategoryIds || knownShared && auth.user?.emailVerified != true) {
+            sharing.showVerificationRequired()
+            return false
+        }
+        return true
     }
 
     private fun editTask(task: HomeTask?) {
         if (task == null) {
             val target = category
+            if (target != null && !requireCategoryAccess(target.id)) return
             if (target != null && !categoryWritable) return
-            startActivity(Intent(this, AddTaskActivity::class.java).apply {
-            })
+            startActivity(AddTaskActivity.createIntent(this, target))
             return
         }
-        if (!task.canEdit) return
-        EditTaskDialog.show(this, task, repository,
+        if (!requireCategoryAccess(task.categoryId, task.isCategoryShared) || !task.canEdit) return
+        val dialog = EditTaskDialog.show(this, task, repository,
             onDelete = { dialog -> confirmDelete(task) { dialog.dismiss() } },
+            onVerificationRequired = sharing::showVerificationRequired,
             onSaved = { refreshTasks() })
+        categoryDialogs[dialog] = task.categoryId
     }
     private fun confirmDelete(task: HomeTask, onDeleted: () -> Unit = {}) {
-        if (!task.canEdit) return
-        DeleteTaskDialog.show(this, task, repository) {
+        if (!requireCategoryAccess(task.categoryId, task.isCategoryShared) || !task.canEdit) return
+        val dialog = DeleteTaskDialog.show(this, task, repository, sharing::showVerificationRequired) {
             onDeleted()
             refreshTasks()
         }
+        categoryDialogs[dialog] = task.categoryId
     }
 
     private fun refreshTasks() {
@@ -938,24 +1325,33 @@ open class HomeActivity : WorkspaceActivity() {
             if (isFinishing || isDestroyed || AccountSession.current(this) !== session) return@loadHome
             result.fold({
                 applyHomeContent(it)
-                render()
-                calendarRefresh?.invoke()
-                searchRefresh?.invoke()
+                renderCurrentTasks()
             }, { failed = true; toast("Không thể tải lại công việc.") })
         }
     }
 
+    private fun renderCurrentTasks() {
+        render()
+        if (workspacePage == null && selectedNavigation == 2 && !categoryFormOpen) showCategoryScreen(categoryOptions)
+        calendarRefresh?.invoke()
+        searchRefresh?.invoke()
+    }
+
     private fun changed(task: HomeTask, result: Result<Unit>) {
         if (isFinishing || isDestroyed) return
-        if (result.isFailure) showTaskUpdateError(task)
+        if (result.isFailure) showTaskUpdateError(task, result.exceptionOrNull())
         reload()
     }
 
-    private fun showTaskUpdateError(task: HomeTask) {
+    private fun showTaskUpdateError(task: HomeTask, error: Throwable?) {
+        if (sharing.showVerificationFailure(error)) return
         val message = "Không thể cập nhật công việc. Vui lòng thử lại."
         if (task.workspaceUid != null) workspaceDialogs.notice(message, error = true) else toast(message)
     }
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+    private fun taskTitleLabel(task: HomeTask, size: Float) = label(task.title, size, ink, true).apply {
+        setCompletedTitleStyle(task.done)
+    }
     private fun label(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
         text = value; textSize = size; setTextColor(color); if (bold) setTypeface(typeface, Typeface.BOLD)
     }
@@ -966,14 +1362,18 @@ open class HomeActivity : WorkspaceActivity() {
 
 
     private fun openNotificationPage(onBack: () -> Unit) {
-        NotificationPreferences.setUnreadNotification(this, false)
-        updateNotificationBadge()
         returnFromNotification = onBack
         showNotificationScreen()
     }
 
+    private fun closeNotificationPage() {
+        val onBack = returnFromNotification
+        reminderRefresh = null
+        returnFromNotification = null
+        if (onBack != null) onBack() else showHomeScreen()
+    }
+
     private fun showNotificationScreen() {
-        notificationPageOpen = true
         val bg = Color.rgb(246, 247, 251)
         val white = Color.WHITE
         val ink = Color.rgb(27, 31, 59)
@@ -981,12 +1381,9 @@ open class HomeActivity : WorkspaceActivity() {
         val red = Color.rgb(204, 69, 82)
         val border = Color.rgb(216, 221, 233)
 
-        val today = LocalDate.now(zone)
-        val now = System.currentTimeMillis()
         var selectionMode = false
         val selectedReminderIds = mutableSetOf<String>()
         var visibleReminderIds = emptySet<String>()
-        var refreshReminder: (() -> Unit)? = null
         var confirmDeleteReminders: ((Set<String>, String) -> Unit)? = null
 
         fun text(
@@ -1019,7 +1416,7 @@ open class HomeActivity : WorkspaceActivity() {
             setTextColor(ink)
             gravity = Gravity.CENTER
             setPadding(0, 0, dp(12), dp(4))
-            setOnClickListener { notificationPageOpen = false; returnFromNotification?.invoke() ?: showHomeScreen() }
+            setOnClickListener { closeNotificationPage() }
         }
 
         header.addView(back, LinearLayout.LayoutParams(dp(42), dp(48)))
@@ -1031,7 +1428,7 @@ open class HomeActivity : WorkspaceActivity() {
             setOnClickListener {
                 selectionMode = !selectionMode
                 if (!selectionMode) selectedReminderIds.clear()
-                refreshReminder?.invoke()
+                reminderRefresh?.invoke()
             }
         }
         val deleteAllAction = text("Xóa tất cả", 14f, red, true).apply {
@@ -1071,8 +1468,9 @@ open class HomeActivity : WorkspaceActivity() {
         fun addSectionHeader(
             title: String,
             count: Int,
-            color: Int,
-            rightText: String? = null
+            titleColor: Int,
+            titleSize: Float = 18f,
+            countColor: Int = titleColor
         ) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1080,17 +1478,11 @@ open class HomeActivity : WorkspaceActivity() {
             }
 
             row.addView(
-                text(title, 18f, color, true),
+                text(title, titleSize, titleColor, true),
                 LinearLayout.LayoutParams(0, -2, 1f)
             )
 
-            row.addView(
-                text(
-                    rightText ?: "$count công việc",
-                    14f,
-                    if (rightText != null) muted else color
-                )
-            )
+            row.addView(text("$count công việc", 14f, countColor))
 
             content.addView(
                 row,
@@ -1108,7 +1500,7 @@ open class HomeActivity : WorkspaceActivity() {
 
         fun toggleReminderSelection(taskId: String) {
             if (!selectedReminderIds.add(taskId)) selectedReminderIds.remove(taskId)
-            refreshReminder?.invoke()
+            reminderRefresh?.invoke()
         }
 
         confirmDeleteReminders = { ids, message ->
@@ -1125,8 +1517,10 @@ open class HomeActivity : WorkspaceActivity() {
                                 selectedReminderIds.removeAll(ids)
                                 selectionMode = false
                                 refreshTasks()
-                                refreshReminder?.invoke()
-                            }.onFailure { toast("Không thể hủy một số lịch nhắc.") }
+                                reminderRefresh?.invoke()
+                            }.onFailure {
+                                if (!sharing.showVerificationFailure(it)) toast("Không thể hủy một số lịch nhắc.")
+                            }
                         }
                     }
                     .show()
@@ -1148,7 +1542,7 @@ open class HomeActivity : WorkspaceActivity() {
                 setOnLongClickListener {
                     selectionMode = true
                     selectedReminderIds.add(task.reminderKey())
-                    refreshReminder?.invoke()
+                    reminderRefresh?.invoke()
                     true
                 }
                 if (task.reminderKey() in selectedReminderIds) background = rounded(Color.rgb(235, 239, 255), 20, brand)
@@ -1180,7 +1574,7 @@ open class HomeActivity : WorkspaceActivity() {
                         if (isFinishing || isDestroyed) return@toggle
 
                         if (result.isFailure) {
-                            showTaskUpdateError(task)
+                            showTaskUpdateError(task, result.exceptionOrNull())
                         }
 
                         repository.load { loadResult ->
@@ -1192,7 +1586,7 @@ open class HomeActivity : WorkspaceActivity() {
                             )
 
                             render()
-                            refreshReminder?.invoke()
+                            reminderRefresh?.invoke()
                         }
                     }
                 }
@@ -1284,25 +1678,33 @@ open class HomeActivity : WorkspaceActivity() {
         fun buildReminderContent() {
             content.removeAllViews()
 
-            val dismissed = NotificationPreferences.dismissedReminders(this)
-            val overdueTasks = tasks
-                .filter {
-                    !it.done && it.dueAt != null && it.dueAt < now && it.reminderKey() !in dismissed
+            val now = System.currentTimeMillis()
+            val reminderZone = zone
+            val today = Instant.ofEpochMilli(now).atZone(reminderZone).toLocalDate()
+            val startOfTomorrow = today.plusDays(1).atStartOfDay(reminderZone).toInstant().toEpochMilli()
+            val startOfFourthDay = today.plusDays(4).atStartOfDay(reminderZone).toInstant().toEpochMilli()
+            val reminders = reminderInbox(now)
+            val overdueTasks = mutableListOf<HomeTask>()
+            val todayTasks = mutableListOf<HomeTask>()
+            val nextThreeDaysTasks = mutableListOf<HomeTask>()
+            val nextSevenDaysTasks = mutableListOf<HomeTask>()
+            for (task in reminders) {
+                val dueAt = checkNotNull(task.dueAt)
+                val group = when {
+                    dueAt < now -> overdueTasks
+                    dueAt < startOfTomorrow -> todayTasks
+                    dueAt < startOfFourthDay -> nextThreeDaysTasks
+                    else -> nextSevenDaysTasks
                 }
-                .sortedBy { it.dueAt }
+                group.add(task)
+            }
+            val upcomingGroups = listOf(
+                "Hôm nay" to todayTasks,
+                "3 ngày tới" to nextThreeDaysTasks,
+                "7 ngày tới" to nextSevenDaysTasks
+            )
 
-            val upcomingTasks = tasks
-                .filter {
-                    !it.done && it.reminderKey() !in dismissed &&
-                            it.dueAt != null &&
-                            it.dueAt >= now &&
-                            Instant.ofEpochMilli(it.dueAt)
-                                .atZone(zone)
-                                .toLocalDate() == today
-                }
-                .sortedBy { it.dueAt }
-
-            visibleReminderIds = (overdueTasks + upcomingTasks).map { it.reminderKey() }.toSet()
+            visibleReminderIds = reminders.mapTo(mutableSetOf()) { it.reminderKey() }
             selectedReminderIds.retainAll(visibleReminderIds)
             updateSelectionActions()
 
@@ -1335,56 +1737,38 @@ open class HomeActivity : WorkspaceActivity() {
                     }
                 )
             } else {
-                overdueTasks.forEach {
+                overdueTasks.sortedBy { it.dueAt }.forEach {
                     addReminderCard(it, true)
                 }
             }
 
             // Sắp đến hạn
-            val upcomingHeader = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-
-            upcomingHeader.addView(
-                text("Sắp đến hạn", 18f, ink, true),
-                LinearLayout.LayoutParams(0, -2, 1f)
-            )
-
-            upcomingHeader.addView(
-                text("Hôm nay · ${upcomingTasks.size}", 14f, muted)
-            )
-
             content.addView(
-                upcomingHeader,
+                text("Sắp đến hạn", 18f, ink, true),
                 LinearLayout.LayoutParams(-1, -2).apply {
                     topMargin = dp(14)
                     bottomMargin = dp(14)
                 }
             )
 
-            if (upcomingTasks.isEmpty()) {
+            for ((groupTitle, groupTasks) in upcomingGroups) {
+                addSectionHeader(groupTitle, groupTasks.size, ink, titleSize = 15f, countColor = muted)
+                groupTasks.sortedBy { it.dueAt }.forEach { addReminderCard(it, false) }
+            }
+            if (upcomingGroups.all { (_, groupTasks) -> groupTasks.isEmpty() }) {
                 content.addView(
-                    text("Không có công việc sắp đến hạn hôm nay", 13f, muted)
+                    text("Không có công việc sắp đến hạn", 13f, muted)
                         .apply {
                             setPadding(0, dp(8), 0, dp(20))
                         }
                 )
-            } else {
-                upcomingTasks.forEach {
-                    addReminderCard(it, false)
-                }
             }
+            updateReminderCount(reminders, markSeen = true)
         }
 
-        // Gán hàm cập nhật danh sách
-        refreshReminder = {
-            buildReminderContent()
-        }
-
-        buildReminderContent()
-
+        reminderRefresh = ::buildReminderContent
         showScreenWithNavigation(root, selectedNavigation, includeTopInset = true)
+        buildReminderContent()
     }
 
     private fun showProfileEditScreen() {
@@ -1547,6 +1931,7 @@ open class HomeActivity : WorkspaceActivity() {
                                 text = "Khôi phục"; textSize = 13f; setTextColor(brand); gravity = Gravity.CENTER
                                 setPadding(dp(12), dp(8), dp(12), dp(8)); isClickable = true; isFocusable = true
                                 setOnClickListener {
+                                    if (!requireCategoryAccess(item.categoryId, item.role != "OWNER")) return@setOnClickListener
                                     fun restoreItem(name: String?, finish: ((String?) -> Unit)? = null) {
                                         repository.trashAction(item, false, name) { restored ->
                                             if (!trashIsCurrent()) return@trashAction
@@ -1557,6 +1942,7 @@ open class HomeActivity : WorkspaceActivity() {
                                                 workspaceDialogs.notice("Đã khôi phục " +
                                                     if (item.entityType == "CATEGORY") "danh mục." else "công việc.")
                                             }.onFailure {
+                                                if (sharing.showVerificationFailure(it, { finish?.invoke(null) })) return@onFailure
                                                 val message = it.message ?: "Không thể khôi phục mục này."
                                                 if (finish != null) finish(message)
                                                 else workspaceDialogs.notice(message, error = true)
@@ -1566,6 +1952,7 @@ open class HomeActivity : WorkspaceActivity() {
                                     if (item.entityType == "CATEGORY") {
                                         workspaceDialogs.form("Khôi phục danh mục", "Tên danh mục", "Khôi phục",
                                             value = item.title, maxLength = 100) { name, finish -> restoreItem(name, finish) }
+                                            ?.let { categoryDialogs[it] = item.categoryId }
                                     } else restoreItem(null)
                                 }
                             }
@@ -1573,6 +1960,7 @@ open class HomeActivity : WorkspaceActivity() {
                                 text = "Xóa vĩnh viễn"; textSize = 13f; setTextColor(danger); gravity = Gravity.CENTER
                                 setPadding(dp(12), dp(8), dp(4), dp(8)); isClickable = true; isFocusable = true
                                 setOnClickListener {
+                                    if (!requireCategoryAccess(item.categoryId)) return@setOnClickListener
                                     workspaceDialogs.confirm(
                                         "Xóa vĩnh viễn?",
                                         item.title + "\nsẽ bị xóa vĩnh viễn. Không thể hoàn tác.",
@@ -1583,10 +1971,12 @@ open class HomeActivity : WorkspaceActivity() {
                                                     trashRefresh?.refresh()
                                                     workspaceDialogs.notice("Đã lưu yêu cầu xóa vĩnh viễn để đồng bộ.")
                                                 }.onFailure {
-                                                    workspaceDialogs.notice(it.message ?: "Không thể xóa mục này.", error = true)
+                                                    if (!sharing.showVerificationFailure(it)) {
+                                                        workspaceDialogs.notice(it.message ?: "Không thể xóa mục này.", error = true)
+                                                    }
                                                 }
                                             }
-                                        })
+                                        })?.let { categoryDialogs[it] = item.categoryId }
                                 }
                             }
                             actions.addView(restore)
@@ -1619,6 +2009,7 @@ open class HomeActivity : WorkspaceActivity() {
     }
 
     private fun showPersonalScreen() {
+        closeWorkspacePage()
         selectedNavigation = 3
         trashRefresh = null
         calendarRefresh = null
@@ -1658,11 +2049,14 @@ open class HomeActivity : WorkspaceActivity() {
         }
 
         fun settingRow(
-            icon: String,
+            icon: String = "",
             title: String,
             isSwitch: Boolean = false,
             checked: Boolean = true,
             danger: Boolean = false,
+            summary: TextView? = null,
+            @DrawableRes iconRes: Int? = null,
+            @IdRes badgeId: Int? = null,
             onSwitchChanged: ((Boolean) -> Unit)? = null
         ): LinearLayout {
             val row = LinearLayout(this).apply {
@@ -1672,17 +2066,21 @@ open class HomeActivity : WorkspaceActivity() {
                 minimumHeight = dp(64)
             }
 
-            val iconBox = TextView(this).apply {
-                text = icon
-                textSize = 22f
-                gravity = Gravity.CENTER
-                setTextColor(if (danger) red else blue)
-                background = rounded(
-                    if (danger) Color.rgb(253, 237, 239)
-                    else Color.rgb(235, 239, 255),
-                    12
-                )
+            val iconColor = if (danger) red else blue
+            val iconBox = if (iconRes != null) {
+                ImageView(this).apply {
+                    setImageResource(iconRes)
+                    imageTintList = ColorStateList.valueOf(iconColor)
+                    scaleType = ImageView.ScaleType.CENTER
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+            } else {
+                text(icon, 22f, iconColor).apply { gravity = Gravity.CENTER }
             }
+            iconBox.background = rounded(
+                if (danger) Color.rgb(253, 237, 239) else Color.rgb(235, 239, 255),
+                12
+            )
 
             row.addView(
                 iconBox,
@@ -1697,6 +2095,7 @@ open class HomeActivity : WorkspaceActivity() {
             content.addView(
                 text(title, 14f, if (danger) red else ink)
             )
+            summary?.let { content.addView(it) }
 
             row.addView(
                 content,
@@ -1721,6 +2120,13 @@ open class HomeActivity : WorkspaceActivity() {
 
                 row.addView(switch)
             } else {
+                badgeId?.let { id ->
+                    row.contentDescription = title
+                    row.isFocusable = true
+                    row.addView(newCountBadge(id), LinearLayout.LayoutParams(-2, -2).apply {
+                        marginEnd = dp(8)
+                    })
+                }
                 row.addView(
                     text("›", 28f, Color.rgb(153, 160, 180)).apply {
                         gravity = Gravity.CENTER
@@ -1868,7 +2274,7 @@ open class HomeActivity : WorkspaceActivity() {
         )
 
         accountCard.addView(
-            settingRow("♧", "Nhắc nhở của tôi").apply {
+            settingRow(title = "Nhắc nhở của tôi", iconRes = R.drawable.ic_bell, badgeId = R.id.personalReminderBadge).apply {
                 isClickable = true; isFocusable = true
                 setOnClickListener { openNotificationPage { showPersonalScreen() } }
             }
@@ -1894,13 +2300,17 @@ open class HomeActivity : WorkspaceActivity() {
 
         settingsCard.addView(
             settingRow(
-                "♧",
-                "Bật thông báo",
+                title = "Bật thông báo",
                 isSwitch = true,
                 checked = NotificationPreferences.isEnabled(this),
+                iconRes = R.drawable.ic_bell,
                 onSwitchChanged = { enabled ->
 
                     NotificationPreferences.setEnabled(this, enabled)
+                    AccountSession.current(this)?.let { current ->
+                        if (enabled) WorkspaceSync.refreshInvitationNotifications(this, current)
+                        else InvitationNotifications.cancel(this, current.uid)
+                    }
 
                     UnifiedTaskRepository.get(this).refreshNotifications { result ->
 
@@ -1916,6 +2326,19 @@ open class HomeActivity : WorkspaceActivity() {
                 }
             )
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val exactReminderStatus = text("", 12f, muted).apply {
+                id = R.id.exact_reminder_status
+                setPadding(0, dp(4), 0, 0)
+            }
+            settingsCard.addView(divider(), LinearLayout.LayoutParams(-1, dp(1)))
+            settingsCard.addView(
+                settingRow("◷", getString(R.string.exact_reminder_settings), summary = exactReminderStatus).apply {
+                    isFocusable = true
+                    setOnClickListener { openExactReminderSettings() }
+                }
+            )
+        }
 
         content.addView(
             settingsCard,
@@ -1927,8 +2350,12 @@ open class HomeActivity : WorkspaceActivity() {
         // Đăng xuất
         if (user != null) {
             content.addView(card().apply {
-                addView(settingRow("✉", "Lời mời danh mục").apply { setOnClickListener { sharing.invitations() } })
-                addView(settingRow("↻", "Vấn đề đồng bộ").apply { setOnClickListener { sharing.conflicts(::refreshTasks) } })
+                addView(settingRow("✉", getString(WorkspacePage.INVITATIONS.title), badgeId = R.id.personalInvitationBadge).apply {
+                    setOnClickListener { openWorkspacePage(WorkspacePage.INVITATIONS) }
+                })
+                addView(settingRow("↻", getString(WorkspacePage.SYNC_ISSUES.title), badgeId = R.id.personalConflictBadge).apply {
+                    setOnClickListener { openWorkspacePage(WorkspacePage.SYNC_ISSUES) }
+                })
             })
         }
         val logoutCard = card()
@@ -1962,8 +2389,15 @@ open class HomeActivity : WorkspaceActivity() {
         )
 
         showScreenWithNavigation(root, 3)
+        updateExactReminderStatus()
     }
 
+    private companion object {
+        const val STATE_PENDING_REMINDER_URI = "pendingReminderUri"
+        const val STATE_PENDING_INVITATION_UID = "pendingInvitationUid"
+        const val STATE_WORKSPACE_PAGE = "workspacePage"
+        const val STATE_WORKSPACE_PAGE_UID = "workspacePageUid"
+    }
 }
 
 internal class TrashRefresh(

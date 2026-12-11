@@ -38,5 +38,6 @@
     <string name="task_editor_close">Đóng màn hình thêm công việc</string>
     <string name="task_editor_title_error">Vui lòng nhập tiêu đề</string>
     <string name="task_editor_save_error">Không thể lưu công việc. Vui lòng thử lại.</string>
+    <string name="task_editor_reminder_elapsed">Giờ nhắc đã qua. Hãy chọn giờ khác hoặc chọn Không nhắc.</string>
     <string name="task_editor_repeat_unavailable">Tự động lặp lại công việc chưa được triển khai. Công việc này sẽ được lưu với lựa chọn Không.</string>
 </resources>

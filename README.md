@@ -6,7 +6,7 @@ Trang chủ yêu cầu phiên Firebase. Sau khi đăng nhập, Room giữ dữ l
 
 Danh mục mặc định ẩn thuộc riêng tài khoản và đồng bộ lên Firestore. Ô Danh mục khi thêm công việc để trống mặc định. Danh mục thường tên to do từ bản cũ giữ nguyên.
 
-Trong **Chia sẻ & thành viên**, OWNER mời theo email và chọn quyền. Người nhận vào **Cá nhân → Lời mời danh mục** bằng email đã xác minh. EDITOR có thể xóa vào thùng rác và khôi phục. Chỉ OWNER được xóa vĩnh viễn. EDITOR và VIEWER có thể chọn **Rời danh mục**. Đồng bộ thay đổi offline cần phiên đúng tài khoản và kết nối trở lại.
+Trong **Chia sẻ & thành viên**, OWNER đã xác minh email có thể mời theo email và chọn quyền. Người nhận mở **Cá nhân → Lời mời danh mục** sau khi xác minh. Danh mục có thành viên đang hoạt động ngoài chủ sở hữu cũng yêu cầu xác minh để mở hoặc chỉnh sửa công việc. Khi bị khóa, dữ liệu đã tải và chỉnh sửa chưa gửi được giữ trên thiết bị. Đồng bộ tiếp tục sau khi máy chủ xác nhận quyền truy cập. EDITOR có thể xóa vào thùng rác và khôi phục. Chỉ OWNER được xóa vĩnh viễn. EDITOR và VIEWER có thể chọn **Rời danh mục**.
 
 Cấu hình lặp của công việc được lưu và đồng bộ.
 
@@ -89,7 +89,7 @@ Cấu trúc thư mục được dựng theo mục 5 và 5.1 của `../docs/Tuan_
 
 - Đường vào: Cá nhân → Đăng nhập → Chưa có tài khoản? Đăng ký. Biểu mẫu yêu cầu họ tên không trống, email hợp lệ, mật khẩu ít nhất 6 ký tự và xác nhận trùng khớp. Chính sách mật khẩu chặt hơn do Firebase Console cấu hình vẫn được SDK kiểm tra; không cắt khoảng trắng của mật khẩu.
 - Tạo tài khoản qua `createUserWithEmailAndPassword`, cập nhật displayName qua `updateProfile`, cache hồ sơ theo Firebase UID và gọi `sendEmailVerification`. Chỉ Firebase xác thực/mang mật khẩu; không thêm cột mật khẩu vào Room và không tự viết dữ liệu nghiệp vụ lên Firestore.
-- Tạo tài khoản thành công giữ phiên Firebase để dùng chức năng cá nhân, không ép xác minh mới được dùng offline. Màn hình kết quả hiển thị email, nút Tôi đã xác minh, Gửi lại email xác minh và Về trang chủ. Tài khoản chưa xác minh có thể mở lại màn hình này từ Cá nhân → Xác minh email.
+- Tạo tài khoản thành công giữ phiên Firebase để dùng chức năng cá nhân, kể cả khi offline. Màn hình kết quả hiển thị email, nút Tôi đã xác minh, Gửi lại email xác minh và Về trang chủ. Tài khoản chưa xác minh có thể mở lại màn hình này từ hộp thoại Xác minh email khi bấm Chia sẻ hoặc vào Cá nhân → Lời mời danh mục.
 - Khi kiểm tra hoặc quay lại màn hình xác minh, SDK gọi `reload()` rồi `getIdToken(true)` trước khi cache trạng thái mới. Backend chia sẻ/lời mời kiểm tra email đã xác minh từ token, không tin cờ cache.
 - Gửi lại email có thời gian chờ 60 giây theo UID trong tiến trình ứng dụng và tôn trọng lỗi hạn mức của Firebase. Không tạo lại tài khoản khi gửi email hoặc cập nhật họ tên thất bại; kết quả vẫn nói rõ tài khoản đã được tạo và hiển thị phần chưa thành công. Nếu cache hồ sơ thất bại sau tạo tài khoản, ứng dụng báo quay lại đăng nhập thay vì đăng ký lại.
 - Back/Tiếp tục offline trong lúc tạo hủy việc nhận kết quả/phiên của yêu cầu đó. Việc hủy không xóa tài khoản đã được Firebase tạo; không tự động chạy thao tác xóa tài khoản. Mật khẩu không được lưu trong ViewModel hoặc SavedState và được xóa khỏi biểu mẫu khi hoàn tất/rời màn hình.

@@ -103,7 +103,7 @@ class RestoreDisplayContextTest {
 
         try {
             open(uid).use { store ->
-                store.database.users().upsert(UserEntity(uid, "a@example.test", "a@example.test", "A"))
+                store.database.users().upsert(UserEntity(uid, "a@example.test", "a@example.test", "A", emailVerified = true))
                 store.database.users().upsert(UserEntity(ownerUid, "b@example.test", "b@example.test", "Minh"))
                 assertTrue(store.apply(snapshot))
                 store.transaction { store.changeTrash(store.trash().single(), purge = false, name = null) }

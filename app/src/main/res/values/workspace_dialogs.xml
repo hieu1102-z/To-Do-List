@@ -1,6 +1,7 @@
 <resources>
     <string name="workspace_dialog_close">Đóng</string>
     <string name="workspace_dialog_empty">Không có mục nào.</string>
+    <string name="workspace_dialog_retry">Thử lại</string>
     <string name="workspace_notice_close">Đóng thông báo</string>
     <string name="sync_conflict_list_title">Vấn đề đồng bộ</string>
     <string name="sync_conflict_category_change">Thay đổi danh mục</string>

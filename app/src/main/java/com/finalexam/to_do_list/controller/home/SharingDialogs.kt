@@ -1,6 +1,6 @@
 package com.finalexam.to_do_list.controller.home
 
-import android.content.Intent
+import android.app.AlertDialog
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -10,9 +10,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.isVisible
 import com.finalexam.to_do_list.R
-import com.finalexam.to_do_list.controller.auth.RegisterActivity
 import com.finalexam.to_do_list.controller.home.WorkspaceDialogs.Action
-import com.finalexam.to_do_list.controller.home.WorkspaceDialogs.ConflictChoice
 import com.finalexam.to_do_list.controller.home.WorkspaceDialogs.Tone
 import com.finalexam.to_do_list.databinding.ViewCategoryMembersBinding
 import com.finalexam.to_do_list.databinding.ViewPendingCategoryInvitationBinding
@@ -25,14 +23,14 @@ import com.finalexam.to_do_list.model.repository.WorkspaceMember
 import com.finalexam.to_do_list.model.repository.WorkspaceMembers
 import com.finalexam.to_do_list.model.repository.WorkspacePendingInvitation
 import com.finalexam.to_do_list.model.repository.WorkspaceRequestError
-import com.finalexam.to_do_list.model.repository.WorkspaceSync
 import com.finalexam.to_do_list.model.repository.businessCode
-import com.finalexam.to_do_list.model.repository.long
 import com.finalexam.to_do_list.model.repository.string
 import com.finalexam.to_do_list.model.repository.uuid
-import java.time.Instant
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
+
+internal data class SyncIssueCard(val title: String, val category: String, val reason: String, val row: Row) {
+    val canResolve: Boolean get() = row["default_category_pending"] != true
+}
 
 internal class SharingDialogs(
     private val activity: HomeActivity,
@@ -41,6 +39,31 @@ internal class SharingDialogs(
 ) {
     private val active get() = !activity.isFinishing && !activity.isDestroyed
     private val auth get() = AuthRepository.get(activity)
+    private val verified get() = auth.user?.emailVerified == true
+    private var memberDialog: Pair<String, AlertDialog?>? = null
+    private var conflictDialog: AlertDialog? = null
+
+    fun showVerificationRequired() {
+        if (active && AccountSession.current(activity) != null) dialogs.showVerificationRequired()
+    }
+
+    fun requireVerified(onOpen: () -> Unit = {}): Boolean {
+        if (!active || AccountSession.current(activity) == null) return false
+        if (verified) return true
+        dialogs.showVerificationRequired(onOpen)
+        return false
+    }
+
+    fun showVerificationFailure(failure: Throwable?, beforePrompt: () -> Unit = {}): Boolean {
+        if (failure?.businessCode() != "EMAIL_NOT_VERIFIED") return false
+        beforePrompt()
+        showVerificationRequired()
+        return true
+    }
+
+    fun dismissProtectedContent(lockedIds: Set<String>) {
+        memberDialog?.takeIf { !verified || it.first in lockedIds }?.second?.dismiss()
+    }
 
     fun bindMembers(
         category: WorkspaceCategory,
@@ -53,6 +76,11 @@ internal class SharingDialogs(
         val cid = category.ref.id
         shareButton.isVisible = false
         val session = AccountSession.current(activity)?.takeIf { active && it.uid == category.ref.workspace.uid } ?: return
+        if (!verified) {
+            shareButton.isVisible = category.role == "OWNER"
+            shareButton.setOnClickListener { dialogs.showVerificationRequired(onOpen = close) }
+            return
+        }
         val binding = ViewCategoryMembersBinding.inflate(activity.layoutInflater, container, true)
         ViewCompat.setAccessibilityHeading(binding.heading, true)
 
@@ -82,6 +110,19 @@ internal class SharingDialogs(
         lateinit var confirmCancel: (WorkspacePendingInvitation) -> Unit
         fun isShared(list: WorkspaceMembers) = list.role != "OWNER" || list.members.any { it.uid != session.uid }
         fun canManage() = attached() && displayed?.role == "OWNER"
+        fun allowSharing() = attached() && requireVerified(onOpen = close)
+
+        fun hideMemberContent() {
+            displayed = null
+            pending = emptyList()
+            pendingGeneration++
+            refreshGeneration++
+            binding.members.removeAllViews()
+            binding.pendingMembers.removeAllViews()
+            showMembership(category.role, false)
+            setStatus(null)
+            shareButton.setOnClickListener { dialogs.showVerificationRequired(onOpen = close) }
+        }
 
         fun updateVisibility() {
             val list = displayed
@@ -104,17 +145,20 @@ internal class SharingDialogs(
         }
 
         fun refreshPending() {
-            if (!canManage()) return
+            if (!verified || !canManage()) return
             val generation = ++pendingGeneration
             repository.refreshPendingInvitations(category) { result ->
-                if (!canManage() || generation != pendingGeneration) return@refreshPendingInvitations
+                if (!verified || !canManage() || generation != pendingGeneration) return@refreshPendingInvitations
                 val warning = activity.getString(R.string.category_members_pending_unavailable)
                 result.fold({ items ->
                     displayPending(items)
                     if (binding.status.text == warning) setStatus(null)
                 }, { failure ->
-                    if (failure.businessCode() == "PERMISSION_DENIED") displayPending(emptyList())
-                    else setStatus(warning, error = true)
+                    when (failure.businessCode()) {
+                        "EMAIL_NOT_VERIFIED" -> hideMemberContent()
+                        "PERMISSION_DENIED" -> displayPending(emptyList())
+                        else -> setStatus(warning, error = true)
+                    }
                 })
             }
         }
@@ -122,7 +166,7 @@ internal class SharingDialogs(
         fun loadPending(synced: Boolean) {
             val generation = pendingGeneration
             repository.cachedPendingInvitations(category) { result ->
-                if (!canManage() || generation != pendingGeneration) return@cachedPendingInvitations
+                if (!verified || !canManage() || generation != pendingGeneration) return@cachedPendingInvitations
                 result.onSuccess(::displayPending)
                 if (synced) refreshPending()
             }
@@ -161,7 +205,7 @@ internal class SharingDialogs(
                         setBackgroundResource(R.drawable.bg_task_delete_cancel)
                         isFocusable = true
                         setOnClickListener {
-                            if (!canManage()) return@setOnClickListener
+                            if (!allowSharing() || !canManage()) return@setOnClickListener
                             memberActions(category, member, name, ::canManage, ::showFeedback) {
                                 changed()
                                 if (attached()) refresh()
@@ -176,9 +220,15 @@ internal class SharingDialogs(
         refresh = {
             val generation = ++refreshGeneration
             repository.refreshMembers(category) { result ->
-                if (!attached() || generation != refreshGeneration) return@refreshMembers
+                if (!verified || !attached() || generation != refreshGeneration) return@refreshMembers
                 result.fold(::display) { failure ->
                     val code = failure.businessCode()
+                    if (code == "EMAIL_NOT_VERIFIED") {
+                        val categoryLocked = (failure as? WorkspaceRequestError)?.categoryLocked == true
+                        if (categoryLocked || displayed?.let(::isShared) == true || category.role != "OWNER") close()
+                        else hideMemberContent()
+                        return@fold
+                    }
                     if (code == "PERMISSION_DENIED") {
                         displayed = null
                         pendingGeneration++
@@ -193,13 +243,13 @@ internal class SharingDialogs(
         }
 
         confirmCancel = confirm@{ invite ->
-            if (!canManage() || invite.id in cancelling) return@confirm
-            dialogs.confirm(
+            if (!allowSharing() || !canManage() || invite.id in cancelling) return@confirm
+            memberDialog = cid to dialogs.confirm(
                 activity.getString(R.string.category_members_cancel_invitation_title),
                 activity.getString(R.string.category_members_cancel_invitation_message, invite.email),
                 Action(activity.getString(R.string.category_members_cancel_invitation), Tone.DESTRUCTIVE) {
                     val currentInvite = pending.firstOrNull { it.id == invite.id } ?: return@Action
-                    if (!canManage() || !cancelling.add(invite.id)) return@Action
+                    if (!allowSharing() || !canManage() || !cancelling.add(invite.id)) return@Action
                     displayPending(pending)
                     setStatus(null)
                     repository.cancelPendingInvitation(category, currentInvite) { result ->
@@ -210,6 +260,7 @@ internal class SharingDialogs(
                             setStatus(activity.getString(R.string.category_members_invitation_cancelled))
                             invitationsChanged()
                         }, { failure ->
+                            if (showVerificationFailure(failure, ::hideMemberContent)) return@fold
                             displayPending(pending)
                             val code = failure.businessCode()
                             setStatus(reason(code), error = true)
@@ -225,9 +276,10 @@ internal class SharingDialogs(
         }
 
         fun showInvite() {
-            if (!canManage()) return
+            if (!allowSharing() || !canManage()) return
             repository.sharing(cid) { ready ->
-                if (!canManage()) return@sharing
+                if (!allowSharing() || !canManage()) return@sharing
+                if (showVerificationFailure(ready.exceptionOrNull(), ::hideMemberContent)) return@sharing
                 if (ready.getOrDefault(false)) invite(category, ::invitationsChanged, ::canManage, ::showFeedback)
                 else setStatus(activity.getString(R.string.category_members_wait_for_sync))
             }
@@ -235,8 +287,8 @@ internal class SharingDialogs(
         binding.invite.setOnClickListener { showInvite() }
         shareButton.setOnClickListener { showInvite() }
         binding.leave.setOnClickListener {
-            if (!attached() || displayed?.role == "OWNER") return@setOnClickListener
-            dialogs.confirm("Rời danh mục?", "Bạn sẽ mất quyền truy cập " + category.name + ".",
+            if (!allowSharing() || displayed?.role == "OWNER") return@setOnClickListener
+            memberDialog = cid to dialogs.confirm("Rời danh mục?", "Bạn sẽ mất quyền truy cập " + category.name + ".",
                 Action("Rời danh mục", Tone.DESTRUCTIVE) {
                     if (attached()) {
                         command("LEAVE", mapOf("category_id" to cid), "Đã rời danh mục.", ::showFeedback) {
@@ -252,7 +304,7 @@ internal class SharingDialogs(
             setStatus(activity.getString(R.string.category_members_loading))
         }
         repository.cachedMembers(category) { result ->
-            if (!attached()) return@cachedMembers
+            if (!verified || !attached()) return@cachedMembers
             result.onSuccess(::display)
             if (result.getOrNull()?.synced ?: (category.revision > 0)) refresh()
             else result.onFailure {
@@ -266,13 +318,13 @@ internal class SharingDialogs(
                               canManage: () -> Boolean, feedback: (String, Boolean) -> Unit, changed: () -> Unit) {
         val fields = mapOf("category_id" to category.ref.id, "target_uid" to member.uid, "base_revision" to member.revision)
         val nextRole = if (member.role == "EDITOR") "VIEWER" else "EDITOR"
-        choose(name, linkedMapOf(
+        memberDialog = category.ref.id to choose(name, linkedMapOf(
             "Đổi thành " + roleLabel(nextRole) to {
                 if (canManage()) command("ROLE", fields + ("role" to nextRole), feedback = feedback, success = changed)
             },
             "Gỡ thành viên" to {
-                if (canManage()) {
-                    dialogs.confirm("Gỡ $name?", "$name sẽ mất quyền truy cập " + category.name + ".",
+                if (canManage() && requireVerified()) {
+                    memberDialog = category.ref.id to dialogs.confirm("Gỡ $name?", "$name sẽ mất quyền truy cập " + category.name + ".",
                         Action("Gỡ", Tone.DESTRUCTIVE) {
                             if (canManage()) command("REMOVE_MEMBER", fields, feedback = feedback, success = changed)
                         })
@@ -283,14 +335,14 @@ internal class SharingDialogs(
 
     private fun invite(category: WorkspaceCategory, changed: () -> Unit, canManage: () -> Boolean,
                        feedback: (String, Boolean) -> Unit) {
-        if (!canManage()) return
-        dialogs.form(
+        if (!canManage() || !requireVerified()) return
+        memberDialog = category.ref.id to dialogs.form(
             title = "Mời vào " + category.name,
             label = "Email người nhận",
             submitLabel = "Chọn quyền",
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
         ) { email, finish ->
-            if (!canManage()) {
+            if (!canManage() || !requireVerified()) {
                 finish(null)
                 return@form
             }
@@ -300,7 +352,7 @@ internal class SharingDialogs(
                 return@form
             }
             finish(null)
-            choose("Quyền của $address", linkedMapOf(
+            memberDialog = category.ref.id to choose("Quyền của $address", linkedMapOf(
                 "Chỉnh sửa" to { if (canManage()) sendInvite(category, address, "EDITOR", changed, feedback) },
                 "Chỉ xem" to { if (canManage()) sendInvite(category, address, "VIEWER", changed, feedback) }
             ))
@@ -313,54 +365,12 @@ internal class SharingDialogs(
             "Đã gửi lời mời trong ứng dụng.", feedback, changed)
     }
 
-    fun invitations() {
-        if (!WorkspaceSync.configured) return showBackendUnavailable()
-        if (auth.user?.emailVerified != true) {
-            dialogs.show("Xác minh email", "Xác minh địa chỉ email để xem và nhận lời mời.",
-                primary = Action("Xác minh") {
-                    activity.startActivity(Intent(activity, RegisterActivity::class.java)
-                        .putExtra(RegisterActivity.EXTRA_VERIFY_ONLY, true))
-                })
-            return
-        }
-        repository.online({ result ->
-            if (!active) return@online
-            result.fold({ rows ->
-                val actions = rows.map { row ->
-                    val title = row.string("category_name") + " · " + roleLabel(row.string("offered_role")) +
-                        " · " + inviteStatus(row.string("status"))
-                    title to { if (active) invitation(row) }
-                }
-                choices("Lời mời danh mục", actions)
-            }, ::error)
-        }) { it.pages("INBOX") }
-    }
-
-    private fun invitation(row: Row) {
-        val fields = mapOf("invitation_id" to row["id"], "category_id" to row["category_id"], "base_revision" to row["revision"])
-        val end = Instant.ofEpochMilli(row.long("expires_at")).atZone(ZoneId.systemDefault())
-            .format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"))
-        val note = roleLabel(row.string("offered_role")) + " · " + inviteStatus(row.string("status")) + "\nHạn: $end"
-        val title = row.string("category_name")
-        val message = "${row["inviter_name"]}\n$note"
-        if (row["status"] != "PENDING") {
-            dialogs.show(title, message)
-        } else {
-            dialogs.show(title, message,
-                primary = Action("Chấp nhận") {
-                    command("ACCEPT", fields, "Đã tham gia danh mục. Danh mục sẽ xuất hiện sau khi đồng bộ.") {}
-                },
-                secondary = Action("Từ chối", Tone.DESTRUCTIVE) { command("DECLINE", fields) { invitations() } },
-                extra = Action("Đóng", Tone.NEUTRAL) {})
-        }
-    }
-
-    fun conflicts(changed: () -> Unit) {
+    internal fun loadSyncIssues(callback: (Result<List<SyncIssueCard>>) -> Unit) {
         val session = AccountSession.current(activity) ?: return
         repository.conflicts { result ->
             if (!active || AccountSession.current(activity) !== session) return@conflicts
-            result.fold({ rows ->
-                dialogs.conflictChoices(rows.map { row ->
+            callback(result.map { rows ->
+                rows.map { row ->
                     val title = (row["target_label"] as? String)?.takeIf(String::isNotBlank)
                         ?: activity.getString(if (row["entity_type"] == "CATEGORY") {
                             R.string.sync_conflict_category_change
@@ -368,38 +378,46 @@ internal class SharingDialogs(
                     val category = (row["category_label"] as? String)?.takeIf(String::isNotBlank)
                         ?: activity.getString(R.string.sync_conflict_unknown_category)
                     val issue = restoreConflictReason(row)?.let(activity::getString) ?: reason(row.string("last_error"))
-                    ConflictChoice(title, category, issue) { showConflict(row, session, changed) }
-                })
-            }, ::error)
+                    SyncIssueCard(title, category, issue, row)
+                }
+            })
         }
     }
 
-    private fun showConflict(row: Row, session: AccountSession, changed: () -> Unit) {
-        fun isCurrent() = active && AccountSession.current(activity) === session
-        if (!isCurrent()) return
+    internal fun closeSyncIssue() {
+        conflictDialog?.dismiss()
+        conflictDialog = null
+    }
+
+    internal fun showSyncIssue(issue: SyncIssueCard, isPageCurrent: () -> Boolean, refresh: () -> Unit) {
+        val session = AccountSession.current(activity) ?: return
+        fun isCurrent() = active && AccountSession.current(activity) === session && isPageCurrent()
+        if (!isCurrent() || !issue.canResolve) return
+        closeSyncIssue()
+        val row = issue.row
         val operationId = row.string("operation_id")
         val comparison = buildSyncConflictComparison(row, ZoneId.systemDefault(), activity::getString)
         val title = activity.getString(comparison.title)
         val discard = Action("Bỏ thay đổi", Tone.DESTRUCTIVE) {
             if (isCurrent()) {
                 repository.discard(operationId) { result ->
-                    if (isCurrent()) result.fold({ changed() }, ::error)
+                    if (isCurrent()) result.fold({ refresh() }, ::error)
                 }
             }
-        }.takeUnless { row["default_category_pending"] == true }
+        }
         val revision = ((row["current"] as? Map<*, *>)?.get("revision") as? Number)?.toLong()
         val reapplyFields = (row["reapply_fields"] as? Set<*>).orEmpty()
         val selectable = comparison.fields.mapNotNull { field ->
             field.key?.takeIf { field.changed && it in reapplyFields }
         }.toSet()
 
-        if (revision == null || selectable.isEmpty() || discard == null) {
-            dialogs.show(title, comparison.summary, primary = discard,
+        if (revision == null || selectable.isEmpty()) {
+            conflictDialog = dialogs.show(title, comparison.summary, primary = discard,
                 content = syncConflictTable(activity, comparison.fields))
             return
         }
 
-        dialogs.selectConflictFields(
+        conflictDialog = dialogs.selectConflictFields(
             title = title,
             content = { selected -> syncConflictTable(activity, comparison.fields, selectable, selected) },
             discard = discard
@@ -408,13 +426,13 @@ internal class SharingDialogs(
             repository.reapplyConflict(operationId, revision, selected) { result ->
                 if (!isCurrent()) return@reapplyConflict
                 result.fold({
-                    changed()
+                    refresh()
                     dialogs.notice(activity.getString(R.string.sync_conflict_reapply_saved))
                 }, { failure ->
                     when {
                         failure is WorkspaceRequestError && failure.code == "REVISION_CONFLICT" -> {
                             dialogs.notice(activity.getString(R.string.sync_conflict_current_updated), error = true)
-                            conflicts(changed)
+                            refresh()
                         }
                         failure is WorkspaceRequestError -> error(failure)
                         else -> dialogs.notice(failure.message ?: activity.getString(R.string.sync_conflict_reapply_failed),
@@ -427,16 +445,17 @@ internal class SharingDialogs(
 
     private fun command(kind: String, data: Row, message: String? = null,
                         feedback: (String, Boolean) -> Unit = dialogs::notice, success: () -> Unit) {
+        if (!requireVerified()) return
         val request = data + mapOf("kind" to kind, "operation_id" to uuid(), "client_occurred_at" to System.currentTimeMillis())
-        repository.online({ result ->
-            if (!active) return@online
+        repository.onlineSharing({ result ->
+            if (!active) return@onlineSharing
             result.fold({ value ->
                 success()
                 val pending = "Máy chủ đang dọn dữ liệu liên quan.".takeIf { value["pending"] == true }
                 listOfNotNull(message, pending).takeIf { it.isNotEmpty() }?.let {
                     feedback(it.joinToString(" "), false)
                 }
-            }, { failure -> feedback(reason(failure.businessCode()), true) })
+            }, { failure -> if (!showVerificationFailure(failure)) feedback(reason(failure.businessCode()), true) })
         }) { it.call(request) }
     }
 
@@ -444,14 +463,6 @@ internal class SharingDialogs(
         "OWNER" -> "Chủ sở hữu"
         "EDITOR" -> "Chỉnh sửa"
         else -> "Chỉ xem"
-    }
-
-    private fun inviteStatus(status: String) = when (status) {
-        "PENDING" -> "Đang chờ"
-        "ACCEPTED" -> "Đã chấp nhận"
-        "REJECTED" -> "Đã từ chối"
-        "CANCELLED" -> "Đã hủy"
-        else -> "Đã hết hạn"
     }
 
     fun showBackendUnavailable() = dialogs.notice(reason("BACKEND_NOT_CONFIGURED"), error = true)
@@ -470,7 +481,9 @@ internal class SharingDialogs(
         else -> "Không thể hoàn tất thao tác"
     }
 
-    private fun error(error: Throwable?) = dialogs.notice(reason(error?.businessCode().orEmpty()), error = true)
+    private fun error(error: Throwable?) {
+        if (!showVerificationFailure(error)) dialogs.notice(reason(error?.businessCode().orEmpty()), error = true)
+    }
 
     private fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()
 

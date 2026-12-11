@@ -17,6 +17,8 @@ interface TaskDao {
         t.revision AS revision, m.role AS memberRole, :uid AS workspaceUid, '' AS syncLabel,
         EXISTS(SELECT 1 FROM category_members other
             WHERE other.category_id=c.id AND other.user_uid<>m.user_uid AND other.status='ACTIVE') AS isCategoryShared,
+        EXISTS(SELECT 1 FROM task_participants mine
+            WHERE mine.task_id=t.id AND mine.user_uid=:uid) AS isCurrentUserParticipant,
         (SELECT GROUP_CONCAT(CASE WHEN u.full_name='' THEN u.email ELSE u.full_name END, ', ')
          FROM task_participants p JOIN users u ON u.uid=p.user_uid
          JOIN category_members pm ON pm.category_id=p.category_id AND pm.user_uid=p.user_uid

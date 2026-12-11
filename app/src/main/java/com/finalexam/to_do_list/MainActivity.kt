@@ -15,6 +15,7 @@ import com.finalexam.to_do_list.controller.home.WorkspaceDialogs.Action
 import com.finalexam.to_do_list.controller.home.WorkspaceDialogs.Tone
 import com.finalexam.to_do_list.model.repository.AccountSession
 import com.finalexam.to_do_list.model.repository.AuthRepository
+import com.finalexam.to_do_list.notification.ReminderNotificationIntents
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -68,7 +69,14 @@ class MainActivity : WorkspaceActivity() {
     }
 
     private fun open(screen: Class<*>) {
-        startActivity(Intent(this, screen).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        val next = Intent(this, screen).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        if (screen == HomeActivity::class.java) {
+            val target = ReminderNotificationIntents.taskTarget(intent)
+            if (target != null && AccountSession.current(this)?.uid == target.uid) {
+                next.setAction(intent.action).setData(intent.data)
+            }
+        }
+        startActivity(next)
         finish()
     }
 }

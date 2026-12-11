@@ -6,6 +6,8 @@ import com.finalexam.to_do_list.model.local.AppDatabase
 import com.finalexam.to_do_list.model.remote.AuthUser
 import com.finalexam.to_do_list.model.repository.AccountCache
 import com.finalexam.to_do_list.model.repository.AccountSessions
+import com.finalexam.to_do_list.model.repository.completeReminderTask
+import com.finalexam.to_do_list.model.repository.defaultCategoryId
 import java.util.concurrent.Executors
 import org.junit.Assert.*
 import org.junit.Test
@@ -18,6 +20,51 @@ import org.robolectric.annotation.SQLiteMode
 @Config(sdk = [28], application = Application::class, manifest = Config.NONE)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class AccountSessionsTest {
+    @Test fun restoresCompletion() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val user = AuthUser("reminder-account", "reminder@example.test", "Reminder", true)
+        val taskId = "reminded-task"
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            executor.submit {
+                val initial = AccountSessions({ user })
+                assertNull(initial.prepare(context, user.uid, false))
+                val original = requireNotNull(initial.current(context))
+                initial.access(context, original) {
+                    transaction {
+                        upsert("tasks", mapOf(
+                            "id" to taskId, "category_id" to defaultCategoryId(user.uid), "created_by_uid" to user.uid,
+                            "title" to "Reminded task", "created_at" to 10L, "client_updated_at" to 10L,
+                        ))
+                    }
+                    assertFalse(home().single().done)
+                }
+
+                val background = AccountSessions({ user })
+                assertNull(background.current(context))
+                val restored = requireNotNull(background.restore(context))
+                assertNotSame(original, restored)
+                background.access(context, restored) { transaction { completeReminderTask(taskId) } }
+
+                val reopened = AccountSessions({ user })
+                val reopenedSession = requireNotNull(reopened.restore(context))
+                assertNotSame(restored, reopenedSession)
+                reopened.access(context, reopenedSession) {
+                    val task = home().single()
+                    assertEquals(taskId, task.id)
+                    assertTrue(task.done)
+                    assertNotNull(task.completedAt)
+                    val command = commands().filter { it["entity_id"] == taskId }.single()
+                    assertEquals("PENDING", command["status"])
+                    assertEquals("COMPLETE", envelope(command)["kind"])
+                }
+            }.get()
+        } finally {
+            executor.shutdownNow()
+            context.deleteDatabase(AppDatabase.accountFileName(user.uid))
+        }
+    }
+
     @Test fun switchUid() {
         val context = ApplicationProvider.getApplicationContext<Application>()
         val first = AuthUser("first-account", "first@example.test", "First", true)

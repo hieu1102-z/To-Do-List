@@ -8,7 +8,9 @@ internal data class WorkspaceSyncDemand(
     val refreshProfile: Boolean = false,
     val reconnected: Boolean = false,
     val upload: Boolean = false,
-    val categories: Map<String, CategorySyncSignal> = emptyMap()
+    val categories: Map<String, CategorySyncSignal> = emptyMap(),
+    val refreshInvitations: Boolean = false,
+    val verificationRefreshed: Boolean = false
 ) {
     fun merge(other: WorkspaceSyncDemand) = WorkspaceSyncDemand(
         discover || other.discover,
@@ -16,7 +18,9 @@ internal data class WorkspaceSyncDemand(
         refreshProfile || other.refreshProfile,
         reconnected || other.reconnected,
         upload || other.upload,
-        categories + other.categories
+        categories + other.categories,
+        refreshInvitations || other.refreshInvitations,
+        verificationRefreshed || other.verificationRefreshed
     )
 }
 
@@ -39,7 +43,8 @@ internal class WorkspaceSyncPass(
     private val onLocalChange: () -> Unit,
     private val reconcileReminders: AccountWorkspace.() -> Unit = {},
     private val uploadRequested: () -> Boolean = { false },
-    private val now: () -> Long = System::currentTimeMillis
+    private val now: () -> Long = System::currentTimeMillis,
+    private val verificationGeneration: () -> Int = { 0 }
 ) {
     private data class Retry(val code: String, val count: Int, val at: Long)
 
@@ -54,10 +59,13 @@ internal class WorkspaceSyncPass(
 
     fun run(demand: WorkspaceSyncDemand): Long? {
         if (!active()) return null
-        discover = discover || demand.discover || demand.repair
+        discover = discover || demand.discover || demand.repair || demand.verificationRefreshed
         repairAll = repairAll || demand.repair
         profile = profile || demand.repair || demand.refreshProfile
         refreshProfile = refreshProfile || demand.refreshProfile
+        if (demand.verificationRefreshed) {
+            storage.access { if (emailVerified) resumeCommandsAfterVerification() }
+        }
         if (demand.reconnected) {
             storage.access { wakeOfflineCommands() }
             if (serviceRetry?.code == "OFFLINE_TRANSPORT") serviceRetry = null
@@ -67,7 +75,7 @@ internal class WorkspaceSyncPass(
         for ((cid, signal) in demand.categories) {
             storage.access {
                 if (signal.cleanupFinished) wakeCategoryCleanup(cid)
-                if (needsSnapshot(cid, signal.seq)) targets += cid
+                if (cid !in serverLockedCategoryIds() && needsSnapshot(cid, signal.seq)) targets += cid
             }
             if (signal.cleanupFinished && pullRetries[cid]?.code == "CATEGORY_BUSY") {
                 pullRetries.remove(cid)
@@ -101,11 +109,23 @@ internal class WorkspaceSyncPass(
             } ?: return true
             val (command, envelope) = next
             val cid = command.string("category_id")
+            val generation = verificationGeneration()
             val response = try {
                 remote.call(envelope)
             } catch (error: WorkspaceRequestError) {
-                if (!active()) return false
+                if (!active() || generation != verificationGeneration()) return false
                 val code = failureCode(error)
+                if (code == "EMAIL_NOT_VERIFIED") {
+                    discover = true
+                    if (error.categoryLocked) {
+                        markLocked(cid)
+                    } else {
+                        storage.access { holdCommandForVerification(command) }
+                        onLocalChange()
+                    }
+                    blocked += cid
+                    return@repeat
+                }
                 val transient = error.isTransientWorkspaceFailure || code == "OFFLINE_TRANSPORT" ||
                     envelope["kind"] == "ENSURE_DEFAULT_CATEGORY" && code == "INVALID_ARGUMENT"
                 storage.access { failed(command, code, transient, error.retryAfterMillis, now()) }
@@ -151,27 +171,53 @@ internal class WorkspaceSyncPass(
 
     private fun discoverCategories() {
         if (!discover) return
+        val generation = verificationGeneration()
         val items = try {
-            remote.pages("LIST", mapOf("include_default" to true, "include_sync_metadata" to true))
+            remote.pages("LIST", mapOf("include_default" to true, "include_sync_metadata" to true, "include_locked" to true))
         } catch (error: WorkspaceRequestError) {
-            serviceRetry = retry(failureCode(error), serviceRetry, error.retryAfterMillis)
+            if (active() && generation == verificationGeneration()) {
+                serviceRetry = retry(failureCode(error), serviceRetry, error.retryAfterMillis)
+            }
             return
         }
-        if (!active()) return
+        if (!active() || generation != verificationGeneration()) return
         serviceRetry = null
         val remoteIds = items.map { it.string("id") }.toSet()
-        storage.access {
-            val localIds = sql.rows("SELECT id FROM categories").map { it.string("id") }
+        val locksChanged = storage.access {
+            val previouslyLocked = serverLockedCategoryIds()
+            val localIds = sql.rows("SELECT id FROM categories").map { it.string("id") }.toSet()
             val creating = creatingCategories()
             // A scoped snapshot will confirm access to categories missing from LIST.
-            targets += (localIds - remoteIds) - creating
-            items.forEach { row ->
-                val cid = row.string("id")
-                if (cid !in creating && (repairAll || needsSnapshot(cid, row.optionalLong("server_seq"), row.string("role")))) {
-                    targets += cid
+            targets += (localIds + previouslyLocked - remoteIds) - creating
+            val changed = transaction {
+                var changed = false
+                for (row in items) {
+                    val cid = row.string("id")
+                    if (row["access"] == "EMAIL_NOT_VERIFIED") {
+                        if (markCategoryLocked(cid)) changed = true
+                        completeTarget(cid)
+                        continue
+                    }
+                    if (cid in previouslyLocked && hasUnconfirmedCategoryPurge(cid)) {
+                        // LIST authorizes the replay of this already-dispatched purge.
+                        if (clearCategoryLock(cid)) changed = true
+                    } else if (cid !in creating &&
+                        (cid in previouslyLocked || repairAll || needsSnapshot(cid, row.optionalLong("server_seq"), row.string("role")))) {
+                        targets += cid
+                    }
                 }
+                if (emailVerified) {
+                    for (cid in previouslyLocked - remoteIds) {
+                        // The purge may have completed while access was locked. Its receipt remains replayable.
+                        if (hasUnconfirmedCategoryPurge(cid) && clearCategoryLock(cid)) changed = true
+                    }
+                }
+                changed
             }
+            if (changed) reconcileReminders(this)
+            changed
         }
+        if (locksChanged) onLocalChange()
         discover = false
         repairAll = false
     }
@@ -185,19 +231,26 @@ internal class WorkspaceSyncPass(
                 completeTarget(cid)
                 continue
             }
+            val generation = verificationGeneration()
             try {
                 val snapshot = remote.snapshot(cid)
-                if (!active()) return
+                if (!active() || generation != verificationGeneration()) return
                 serviceRetry = null
-                if (storage.access { apply(snapshot).also { if (it) reconcileReminders(this) } }) {
-                    WorkspaceTiming.record("room_applied", categoryId = cid, serverSeq = snapshot.seq)
+                if (storage.access {
+                    val applied = apply(snapshot)
+                    val unlocked = (applied || category(cid) == null) && clearCategoryLock(cid)
+                    if (applied) WorkspaceTiming.record("room_applied", categoryId = cid, serverSeq = snapshot.seq)
+                    (applied || unlocked).also { if (it) reconcileReminders(this) }
+                }) {
                     onLocalChange()
                 }
                 completeTarget(cid)
             } catch (error: WorkspaceRequestError) {
-                if (!active()) return
+                if (!active() || generation != verificationGeneration()) return
                 val code = failureCode(error)
-                if (code == "PERMISSION_DENIED" && storage.access { cid != defaultCategoryId(uid) }) {
+                if (code == "EMAIL_NOT_VERIFIED") {
+                    markLocked(cid)
+                } else if (code == "PERMISSION_DENIED" && storage.access { cid != defaultCategoryId(uid) }) {
                     storage.access { if (dropCategory(cid)) reconcileReminders(this) }
                     completeTarget(cid)
                     onLocalChange()
@@ -209,6 +262,12 @@ internal class WorkspaceSyncPass(
                 }
             }
         }
+    }
+
+    private fun markLocked(cid: String) {
+        val changed = storage.access { markCategoryLocked(cid).also { if (it) reconcileReminders(this) } }
+        completeTarget(cid)
+        if (changed) onLocalChange()
     }
 
     private fun AccountWorkspace.creatingCategories() = commands()

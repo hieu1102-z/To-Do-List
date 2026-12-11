@@ -8,49 +8,62 @@ import android.net.Uri
 import android.os.Build
 
 object TaskReminderScheduler {
-    private fun intent(context: Context, id: String, title: String, uid: String, at: Long): PendingIntent {
-        val broadcast = Intent(context, TaskReminderReceiver::class.java).apply {
-            putExtra("task_id", id)
-            putExtra("task_title", title)
-            putExtra("account_uid", uid)
-            putExtra("scheduled_at", at)
-            data = Uri.Builder().scheme("todolist").authority("reminder").appendPath(uid).appendPath(id).build()
+    internal enum class Mode { EXACT, INEXACT }
+
+    private fun reminderIntent(context: Context, taskId: String, uid: String, remindAt: Long?) =
+        Intent(context, TaskReminderReceiver::class.java).apply {
+            data = Uri.Builder().scheme("todolist").authority("reminder")
+                .appendPath(uid).appendPath(taskId).apply {
+                    if (remindAt != null) appendPath(remindAt.toString())
+                }.build()
+            if (remindAt != null) {
+                putExtra("task_id", taskId)
+                putExtra("account_uid", uid)
+                putExtra("scheduled_at", remindAt)
+            }
         }
-        return PendingIntent.getBroadcast(context, 0, broadcast,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-    }
 
     internal fun cancelLegacy(context: Context, id: String) {
         val broadcast = Intent(context, TaskReminderReceiver::class.java).apply {
             data = Uri.parse("todolist://reminder/$id")
         }
-        PendingIntent.getBroadcast(context, 0, broadcast, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
-            ?.let { operation -> manager(context).cancel(operation); operation.cancel() }
+        cancel(context, broadcast)
     }
 
     private fun manager(context: Context) = context.getSystemService(AlarmManager::class.java)
     fun canScheduleExactAlarms(context: Context) =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.S || manager(context).canScheduleExactAlarms()
 
-    fun schedule(context: Context, taskId: String, title: String, remindAt: Long, uid: String): Boolean {
-        if (remindAt <= System.currentTimeMillis()) {
-            cancel(context, taskId, title, uid)
-            return false
-        }
+    internal fun preferredMode(context: Context) =
+        if (canScheduleExactAlarms(context)) Mode.EXACT else Mode.INEXACT
+
+    internal fun schedule(context: Context, taskId: String, uid: String, remindAt: Long, mode: Mode, currentTime: Long): Mode? {
+        if (remindAt <= currentTime) return null
         val alarm = manager(context)
-        val operation = intent(context, taskId, title, uid, remindAt)
+        val operation = PendingIntent.getBroadcast(
+            context, 0, reminderIntent(context, taskId, uid, remindAt), PendingIntent.FLAG_IMMUTABLE
+        )
         return try {
-            if (canScheduleExactAlarms(context)) {
+            if (mode == Mode.EXACT) {
                 alarm.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, remindAt, operation)
             } else alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, remindAt, operation)
-            true
+            mode
         } catch (_: SecurityException) {
-            runCatching { alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, remindAt, operation) }.isSuccess
+            if (mode == Mode.INEXACT) null else runCatching {
+                alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, remindAt, operation)
+                Mode.INEXACT
+            }.getOrNull()
         }
     }
 
-    fun cancel(context: Context, taskId: String, title: String, uid: String) {
-        val operation = intent(context, taskId, title, uid, 0)
+    internal fun cancel(context: Context, taskId: String, uid: String, remindAt: Long?) {
+        cancel(context, reminderIntent(context, taskId, uid, remindAt))
+    }
+
+    private fun cancel(context: Context, intent: Intent) {
+        val operation = PendingIntent.getBroadcast(
+            context, 0, intent, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        ) ?: return
         manager(context).cancel(operation)
         operation.cancel()
     }

@@ -1,6 +1,7 @@
 package com.finalexam.to_do_list.controller.home
 
 import android.app.AlertDialog
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
@@ -9,7 +10,6 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
@@ -17,26 +17,38 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
 import androidx.core.content.ContextCompat
-import androidx.core.view.AccessibilityDelegateCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.core.view.isVisible
 import com.finalexam.to_do_list.R
+import com.finalexam.to_do_list.controller.auth.RegisterActivity
 import com.finalexam.to_do_list.databinding.DialogWorkspaceBinding
-import com.finalexam.to_do_list.databinding.ViewSyncConflictCardBinding
 import com.finalexam.to_do_list.databinding.ViewWorkspaceNoticeBinding
 
 internal class WorkspaceDialogs(private val activity: ComponentActivity) {
     enum class Tone { NEUTRAL, PRIMARY, DESTRUCTIVE }
 
     data class Action(val label: String, val tone: Tone = Tone.PRIMARY, val run: () -> Unit)
-    data class ConflictChoice(val title: String, val category: String, val reason: String, val onSelect: () -> Unit)
 
     private val closeLabel get() = activity.getString(R.string.workspace_dialog_close)
     private val cancelLabel get() = activity.getString(R.string.task_delete_cancel)
     private val active get() = !activity.isFinishing && !activity.isDestroyed
     private var notice: ViewWorkspaceNoticeBinding? = null
+    private var verificationDialog: AlertDialog? = null
+
+    fun showVerificationRequired(onOpen: () -> Unit = {}) {
+        if (verificationDialog?.isShowing == true) return
+        verificationDialog = show(
+            title = activity.getString(R.string.verify_email_title),
+            message = activity.getString(R.string.sharing_verification_required),
+            primary = Action(activity.getString(R.string.verify_email_title)) {
+                onOpen()
+                activity.startActivity(Intent(activity, RegisterActivity::class.java)
+                    .putExtra(RegisterActivity.EXTRA_VERIFY_ONLY, true))
+            },
+            secondary = Action(activity.getString(R.string.sharing_verify_later), Tone.NEUTRAL) {}
+        )
+    }
 
     fun show(
         title: String,
@@ -52,33 +64,6 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
         binding.secondary.bind(secondary, dialog)
         primary?.let { binding.primary.bind(it, dialog) }
         extra?.let { binding.extra.bind(it, dialog) }
-    }
-
-    fun conflictChoices(choices: List<ConflictChoice>) {
-        val message = activity.getString(R.string.workspace_dialog_empty).takeIf { choices.isEmpty() }
-        panel(activity.getString(R.string.sync_conflict_list_title), message) { dialog, binding ->
-            binding.secondary.bind(Action(closeLabel, Tone.NEUTRAL) {}, dialog)
-            choices.forEachIndexed { index, choice ->
-                val card = ViewSyncConflictCardBinding.inflate(activity.layoutInflater, binding.options, false)
-                card.issueTitle.text = choice.title
-                card.issueCategory.text = choice.category
-                card.issueReason.text = choice.reason
-                ViewCompat.setScreenReaderFocusable(card.root, true)
-                ViewCompat.setAccessibilityDelegate(card.root, object : AccessibilityDelegateCompat() {
-                    override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
-                        super.onInitializeAccessibilityNodeInfo(host, info)
-                        info.className = Button::class.java.name
-                    }
-                })
-                card.root.setOnClickListener {
-                    dialog.dismiss()
-                    choice.onSelect()
-                }
-                binding.options.addView(card.root, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { if (index > 0) topMargin = dp(8) })
-            }
-        }
     }
 
     fun selectConflictFields(
@@ -118,20 +103,24 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
     fun confirm(title: String, message: String, action: Action, cancel: String = cancelLabel) =
         show(title, message, action, Action(cancel, Tone.NEUTRAL) {})
 
-    fun choices(title: String, options: List<Pair<String, () -> Unit>>) {
+    fun choices(title: String, options: List<Pair<String, () -> Unit>>): AlertDialog? {
         val message = activity.getString(R.string.workspace_dialog_empty).takeIf { options.isEmpty() }
-        panel(title, message) { dialog, binding ->
+        return panel(title, message) { dialog, binding ->
             binding.secondary.bind(Action(closeLabel, Tone.NEUTRAL) {}, dialog)
-            options.forEachIndexed { index, (label, select) ->
-                val button = Button(activity).apply {
-                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                    setPadding(dp(14), dp(8), dp(14), dp(8))
-                    bind(Action(label, Tone.NEUTRAL, select), dialog)
-                }
-                binding.options.addView(button, LinearLayout.LayoutParams(-1, -2).apply {
-                    if (index > 0) topMargin = dp(8)
-                })
+            binding.addChoices(options, dialog)
+        }
+    }
+
+    private fun DialogWorkspaceBinding.addChoices(choices: List<Pair<String, () -> Unit>>, dialog: AlertDialog) {
+        choices.forEachIndexed { index, (label, select) ->
+            val button = Button(activity).apply {
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                bind(Action(label, Tone.NEUTRAL, select), dialog)
             }
+            options.addView(button, LinearLayout.LayoutParams(-1, -2).apply {
+                if (index > 0) topMargin = dp(8)
+            })
         }
     }
 
@@ -222,8 +211,8 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
         }
     }
 
-    private fun panel(title: String, message: String?, bind: (AlertDialog, DialogWorkspaceBinding) -> Unit) {
-        if (!active) return
+    private fun panel(title: String, message: String?, bind: (AlertDialog, DialogWorkspaceBinding) -> Unit): AlertDialog? {
+        if (!active) return null
         val binding = DialogWorkspaceBinding.inflate(activity.layoutInflater)
         val dialog = AlertDialog.Builder(activity).create()
         dialog.setView(binding.root, 0, 0, 0, 0)
@@ -237,10 +226,11 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
             dialog.window?.apply {
                 setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
                 setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
-                setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                resizeForKeyboard()
             }
         }
         dialog.show()
+        return dialog
     }
 
     private fun Button.bind(action: Action, dialog: AlertDialog) {

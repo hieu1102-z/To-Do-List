@@ -4,7 +4,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 /** Supplement to Room's exported JSON: SQLite CHECKs and partial indexes from DBML. */
 internal object SchemaSql {
-    val tables = listOf("users", "categories", "category_members", "category_invitations", "tasks", "task_participants", "subtasks", "task_reminders", "sync_queue", "sync_state")
+    val tables = listOf("users", "categories", "category_members", "category_invitations", "tasks", "task_participants", "subtasks", "task_reminders", "sync_queue", "sync_state", "workspace_category_locks")
+    const val createWorkspaceCategoryLocks = """CREATE TABLE IF NOT EXISTS `workspace_category_locks` (`category_id` TEXT NOT NULL, PRIMARY KEY (`category_id`))"""
     val createStatements = listOf(
         """CREATE TABLE IF NOT EXISTS `users` (`uid` TEXT NOT NULL, `email` TEXT NOT NULL, `email_key` TEXT NOT NULL, `full_name` TEXT NOT NULL, `email_verified` INTEGER NOT NULL DEFAULT 0, `avatar_url` TEXT, `server_updated_at` INTEGER, PRIMARY KEY (`uid`), CHECK (email_verified IN (0,1)))""",
         """CREATE TABLE IF NOT EXISTS `categories` (`id` TEXT NOT NULL, `owner_uid` TEXT NOT NULL, `name` TEXT NOT NULL, `name_key` TEXT NOT NULL, `color` TEXT, `created_at` INTEGER NOT NULL, `client_updated_at` INTEGER NOT NULL, `server_updated_at` INTEGER, `revision` INTEGER NOT NULL DEFAULT 0, `server_seq` INTEGER NOT NULL DEFAULT 0, `deleted_at` INTEGER, `icon` TEXT, PRIMARY KEY (`id`), FOREIGN KEY (owner_uid) REFERENCES users (uid) ON UPDATE NO ACTION ON DELETE NO ACTION)""",
@@ -23,7 +24,8 @@ internal object SchemaSql {
         """CREATE TABLE IF NOT EXISTS `task_reminders` (`task_id` TEXT NOT NULL, `user_uid` TEXT NOT NULL, `remind_at` INTEGER NOT NULL, `is_enabled` INTEGER NOT NULL DEFAULT 1, `client_updated_at` INTEGER NOT NULL, `server_updated_at` INTEGER, `revision` INTEGER NOT NULL DEFAULT 0, `deleted_at` INTEGER, PRIMARY KEY (`task_id`, `user_uid`), FOREIGN KEY (user_uid) REFERENCES users (uid) ON UPDATE NO ACTION ON DELETE NO ACTION, FOREIGN KEY (task_id) REFERENCES tasks (id) ON UPDATE NO ACTION ON DELETE CASCADE, CHECK (is_enabled IN (0,1)))""",
         """CREATE TABLE IF NOT EXISTS `sync_queue` (`operation_id` TEXT NOT NULL, `actor_uid` TEXT NOT NULL, `category_id` TEXT NOT NULL, `entity_type` TEXT NOT NULL, `entity_id` TEXT NOT NULL, `action` TEXT NOT NULL, `payload_json` TEXT, `base_revision` INTEGER NOT NULL DEFAULT 0, `client_occurred_at` INTEGER NOT NULL, `status` TEXT NOT NULL DEFAULT 'PENDING', `retry_count` INTEGER NOT NULL DEFAULT 0, `last_error` TEXT, `next_retry_at` INTEGER, `predecessor_id` TEXT, `dispatched` INTEGER NOT NULL DEFAULT 0, `membership_revision` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (`operation_id`), FOREIGN KEY (actor_uid) REFERENCES users (uid) ON UPDATE NO ACTION ON DELETE NO ACTION, CHECK (action IN ('CREATE','UPDATE','DELETE')), CHECK ((action='DELETE' AND payload_json IS NULL) OR (action IN ('CREATE','UPDATE') AND payload_json IS NOT NULL)), CHECK (status IN ('PENDING','SENDING','ACKED','FAILED','REJECTED')))""",
         """CREATE INDEX IF NOT EXISTS `idx_outbox_pending` ON `sync_queue` (actor_uid, status, next_retry_at)""",
-        """CREATE TABLE IF NOT EXISTS `sync_state` (`user_uid` TEXT NOT NULL, `category_id` TEXT NOT NULL, `last_server_seq` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (`user_uid`, `category_id`), FOREIGN KEY (user_uid) REFERENCES users (uid) ON UPDATE NO ACTION ON DELETE NO ACTION)"""
+        """CREATE TABLE IF NOT EXISTS `sync_state` (`user_uid` TEXT NOT NULL, `category_id` TEXT NOT NULL, `last_server_seq` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (`user_uid`, `category_id`), FOREIGN KEY (user_uid) REFERENCES users (uid) ON UPDATE NO ACTION ON DELETE NO ACTION)""",
+        createWorkspaceCategoryLocks
     )
 
     fun create(db: SupportSQLiteDatabase) { createStatements.forEach(db::execSQL) }

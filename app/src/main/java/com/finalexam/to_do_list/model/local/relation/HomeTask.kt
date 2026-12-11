@@ -21,7 +21,8 @@ data class HomeTask(
     val memberRole: String = "OWNER",
     val workspaceUid: String? = null,
     val syncLabel: String = "",
-    val isCategoryShared: Boolean = false
+    val isCategoryShared: Boolean = false,
+    val isCurrentUserParticipant: Boolean = false
 ) {
     val canEdit get() = (memberRole == "OWNER" || memberRole == "EDITOR")
     val sourceIcon get() = when (syncLabel) {

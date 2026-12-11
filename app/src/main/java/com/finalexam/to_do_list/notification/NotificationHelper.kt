@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -40,7 +41,8 @@ object NotificationHelper {
         context: Context,
         taskId: String,
         taskTitle: String,
-        uid: String
+        uid: String,
+        canComplete: Boolean = false,
     ) {
         if (
             Build.VERSION.SDK_INT >= 33 &&
@@ -54,8 +56,11 @@ object NotificationHelper {
 
         createChannel(context)
 
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+        val contentIntent = PendingIntent.getActivity(
+            context, 0, ReminderNotificationIntents.openTask(context, uid, taskId), PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_checklist)
             .setContentTitle("Đến giờ thực hiện công việc!")
             .setContentText(taskTitle)
             .setStyle(
@@ -63,13 +68,20 @@ object NotificationHelper {
                     .bigText("Công việc \"$taskTitle\" đã đến thời hạn.")
             )
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(contentIntent)
             .setAutoCancel(true)
-            .build()
+
+        if (canComplete) {
+            val completionIntent = PendingIntent.getBroadcast(
+                context, 0, ReminderNotificationIntents.completeTask(context, uid, taskId), PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(R.drawable.ic_check, context.getString(R.string.reminder_mark_complete), completionIntent)
+        }
 
         NotificationManagerCompat.from(context).notify(
             uid,
             taskId.hashCode(),
-            notification
+            builder.build()
         )
     }
 }

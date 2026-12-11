@@ -9,6 +9,8 @@ import com.finalexam.to_do_list.model.local.entity.UserEntity
 import com.finalexam.to_do_list.model.repository.AccountWorkspace
 import com.finalexam.to_do_list.model.repository.OFFLINE_TRANSPORT
 import com.finalexam.to_do_list.model.repository.WorkspaceSnapshot
+import com.finalexam.to_do_list.model.repository.WorkspaceRequestError
+import com.finalexam.to_do_list.model.repository.completeReminderTask
 import com.finalexam.to_do_list.model.repository.defaultCategoryId
 import com.finalexam.to_do_list.model.repository.long
 import com.finalexam.to_do_list.model.repository.rows
@@ -37,7 +39,7 @@ class AccountWorkspaceTest {
         val path = context.getDatabasePath(dbName)
         path.parentFile!!.mkdirs()
         SQLiteDatabase.openOrCreateDatabase(path, null).use { old ->
-            SchemaSql.createStatements.forEach {
+            SchemaSql.createStatements.filterNot { it == SchemaSql.createWorkspaceCategoryLocks }.forEach {
                 old.execSQL(it.replace(", " + '`' + "predecessor_id" + '`' + " TEXT, " +
                     '`' + "dispatched" + '`' + " INTEGER NOT NULL DEFAULT 0, " +
                     '`' + "membership_revision" + '`' + " INTEGER NOT NULL DEFAULT 0", "").replace(", `icon` TEXT", ""))
@@ -49,7 +51,7 @@ class AccountWorkspaceTest {
         }
         try {
             open(uid).use { store ->
-                assertEquals(6, store.sql.version)
+                assertEquals(7, store.sql.version)
                 assertEquals(3, store.category("old")!!.long("deleted_at").toInt())
                 assertEquals("Account", store.database.users().find(uid)!!.fullName)
                 assertTrue(store.sql.rows("SELECT name FROM sqlite_master WHERE name LIKE 'local_category_%'").isEmpty())
@@ -121,8 +123,8 @@ class AccountWorkspaceTest {
         val editorUid = uuid()
         try {
             open(uid).use { store ->
-                store.database.users().upsert(UserEntity(uid, "a@example.test", "a@example.test", "A"))
-                store.database.users().upsert(UserEntity(editorUid, "e@example.test", "e@example.test", "Editor"))
+                store.database.users().upsert(UserEntity(uid, "a@example.test", "a@example.test", "A", emailVerified = true))
+                store.database.users().upsert(UserEntity(editorUid, "e@example.test", "e@example.test", "Editor", emailVerified = true))
                 val cid = store.transaction { store.createCategory("Study") }
                 store.transaction { store.createCategory("Plans") }
                 store.upsert("category_members", mapOf("category_id" to cid, "user_uid" to editorUid,
@@ -345,7 +347,7 @@ class AccountWorkspaceTest {
         val viewer = uuid()
         try {
             open(uid).use { store ->
-                store.database.users().upsert(UserEntity(uid, "a@example.test", "a@example.test", "A"))
+                store.database.users().upsert(UserEntity(uid, "a@example.test", "a@example.test", "A", emailVerified = true))
                 store.database.users().upsert(UserEntity(viewer, "v@example.test", "v@example.test", "Viewer"))
                 val cid = store.createCategory("Project")
                 store.upsert("tasks", mapOf("id" to uuid(), "category_id" to cid, "created_by_uid" to uid,
@@ -359,6 +361,56 @@ class AccountWorkspaceTest {
 
                 store.upsert("category_members", membership + ("status" to "REMOVED"))
                 assertFalse(store.home().single().isCategoryShared)
+            }
+        } finally { context.deleteDatabase(AppDatabase.accountFileName(uid)) }
+    }
+
+    @Test fun keepsLockedDraft() {
+        val uid = uuid()
+        val viewer = uuid()
+        val shared = uuid()
+        val personal = uuid()
+        val unknown = uuid()
+        val taskId = uuid()
+        val deleted = uuid()
+        val owner = UserEntity(uid, "a@example.test", "a@example.test", "Owner")
+        try {
+            open(uid).use { store ->
+                store.database.users().upsert(owner)
+                store.database.users().upsert(UserEntity(viewer, "v@example.test", "v@example.test", "Viewer"))
+                store.createCategory("Project", shared)
+                store.createCategory("Personal", personal)
+                store.upsert("category_members", mapOf("category_id" to shared, "user_uid" to viewer,
+                    "role" to "VIEWER", "joined_at" to 1))
+                val task = mapOf("id" to taskId, "category_id" to shared, "created_by_uid" to uid,
+                    "title" to "Draft", "created_at" to 1, "client_updated_at" to 1)
+                store.upsert("tasks", task)
+                store.upsert("tasks", task + mapOf("id" to deleted, "deleted_at" to 2))
+                store.enqueue(shared, "TASK", taskId, "CREATE", 0, mapOf("title" to "Draft"))
+                assertEquals(setOf(shared), store.lockedCategoryIds())
+                assertEquals(setOf(shared), AccountWorkspace(viewer, store.database).lockedCategoryIds())
+                store.rememberUnverifiedCategoryLocks()
+                assertFalse(store.markCategoryLocked(shared))
+                assertTrue(store.markCategoryLocked(unknown))
+                assertFalse(store.markCategoryLocked(defaultCategoryId(uid)))
+            }
+            open(uid).use { store ->
+                assertEquals(setOf(shared, unknown), store.lockedCategoryIds())
+                assertEquals(listOf("Personal"), store.categories().map { it.name })
+                assertTrue(store.home().isEmpty())
+                assertTrue(store.trash().isEmpty())
+                assertEquals("EMAIL_NOT_VERIFIED", assertThrows(WorkspaceRequestError::class.java) {
+                    store.completeReminderTask(taskId)
+                }.code)
+                assertEquals(personal, store.nextRunnableCommand(emptySet(), Long.MAX_VALUE)?.get("category_id"))
+                val queued = store.commands().filter { it["category_id"] == shared }
+                assertEquals(2, queued.size)
+                store.database.users().upsert(owner.copy(emailVerified = true))
+                assertTrue(store.home().isEmpty())
+                assertTrue(store.clearCategoryLock(shared))
+                assertEquals(taskId, store.home().single().id)
+                assertEquals(deleted, store.trash().single().id)
+                assertEquals(queued, store.commands().filter { it["category_id"] == shared })
             }
         } finally { context.deleteDatabase(AppDatabase.accountFileName(uid)) }
     }

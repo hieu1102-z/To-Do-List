@@ -43,7 +43,8 @@ class DatabaseMigrationTest {
         val name = AppDatabase.accountFileName(uid)
         try {
             context.openOrCreateDatabase(name, 0, null).use { old ->
-                SchemaSql.createStatements.forEach { old.execSQL(it.replace(", `icon` TEXT", "")) }
+                SchemaSql.createStatements.filterNot { it == SchemaSql.createWorkspaceCategoryLocks }
+                    .forEach { old.execSQL(it.replace(", `icon` TEXT", "")) }
                 old.execSQL("INSERT INTO users(uid,email,email_key,full_name) VALUES(?,'test@example.test','test@example.test','Owner')", arrayOf(uid))
                 old.execSQL("INSERT INTO categories(id,owner_uid,name,name_key,color,created_at,client_updated_at) VALUES('old',?,'to do','to do','#5064EE',1,1)", arrayOf(uid))
                 old.execSQL("INSERT INTO category_members(category_id,user_uid,role,joined_at) VALUES('old',?,'OWNER',1)", arrayOf(uid))
@@ -54,7 +55,7 @@ class DatabaseMigrationTest {
                 old.version = 4
             }
             open(uid).use {
-                assertEquals(6, it.sql.version)
+                assertEquals(7, it.sql.version)
                 val old = it.categories().single()
                 assertEquals("to do", old.name)
                 assertEquals("#5064EE", old.color)

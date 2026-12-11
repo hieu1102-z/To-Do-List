@@ -20,7 +20,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.finalexam.to_do_list.R
 import com.finalexam.to_do_list.databinding.ActivityAddTaskBinding
 import com.finalexam.to_do_list.model.local.relation.HomeTask
+import com.finalexam.to_do_list.model.repository.ReminderTimeElapsed
 import com.finalexam.to_do_list.model.repository.UnifiedTaskRepository
+import com.finalexam.to_do_list.model.repository.businessCode
 import com.finalexam.to_do_list.util.TaskDetailText
 import java.time.Instant
 import java.time.ZoneId
@@ -30,10 +32,11 @@ import java.util.Calendar
 /** Uses the exact add form layout inside a floating, scrollable dialog. */
 internal object EditTaskDialog {
     fun show(activity: ComponentActivity, task: HomeTask, repository: UnifiedTaskRepository,
-             onDelete: (AlertDialog) -> Unit, onSaved: () -> Unit) {
+             onDelete: (AlertDialog) -> Unit, onVerificationRequired: () -> Unit, onSaved: () -> Unit): AlertDialog {
         val form = ActivityAddTaskBinding.inflate(activity.layoutInflater)
         val dialog = AlertDialog.Builder(activity).create()
         dialog.setView(form.root, 0, 0, 0, 0)
+        var pickerDialog: AlertDialog? = null
         var busy = false
         var dueAt = task.dueAt
         var priority = task.priority
@@ -93,7 +96,7 @@ internal object EditTaskDialog {
         form.reminder.text = TaskDetailText.reminder(task)
         form.reminder.setOnClickListener {
             if (busy) return@setOnClickListener
-            AlertDialog.Builder(activity).setTitle(R.string.task_editor_reminder)
+            pickerDialog = AlertDialog.Builder(activity).setTitle(R.string.task_editor_reminder)
                 .setSingleChoiceItems(reminderLabels, if (!reminderChanged && task.remindAt == null) 0 else offsets.indexOf(reminderMinutes)) { picker, index ->
                     reminderChanged = true; reminderMinutes = offsets[index]
                     form.reminder.text = reminderLabels[index]; picker.dismiss()
@@ -103,13 +106,14 @@ internal object EditTaskDialog {
             if (busy) return@setOnClickListener
             val calendar = Calendar.getInstance().apply { dueAt?.let { timeInMillis = it } }
             val picker = DatePickerDialog(activity, { _, year, month, day ->
-                TimePickerDialog(activity, { _, hour, minute ->
+                pickerDialog = TimePickerDialog(activity, { _, hour, minute ->
                     calendar.set(year, month, day, hour, minute, 0); calendar.set(Calendar.MILLISECOND, 0)
                     dueAt = calendar.timeInMillis; renderDate()
-                }, calendar.get(Calendar.HOUR_OF_DAY), calendar.get(Calendar.MINUTE), true).show()
+                }, calendar.get(Calendar.HOUR_OF_DAY), calendar.get(Calendar.MINUTE), true).apply { show() }
             }, calendar.get(Calendar.YEAR), calendar.get(Calendar.MONTH), calendar.get(Calendar.DAY_OF_MONTH))
             picker.setButton(AlertDialog.BUTTON_NEUTRAL, "Bỏ hạn") { _, _ -> dueAt = null; renderDate() }
             picker.show()
+            pickerDialog = picker
         }
         val delete = TextView(activity).apply {
             text = activity.getString(R.string.task_detail_delete); textSize = 13f
@@ -134,11 +138,20 @@ internal object EditTaskDialog {
             }
             setBusy(true)
             form.error.visibility = View.GONE
-            val callback: (Result<Unit>) -> Unit = { result ->
+            val callback: (Result<Unit>) -> Unit = callback@{ result ->
                 if (!activity.isFinishing && !activity.isDestroyed) {
                     if (result.isSuccess) { dialog.dismiss(); onSaved() }
                     else if (dialog.isShowing) {
-                        setBusy(false); form.error.setText(R.string.task_editor_save_error); form.error.visibility = View.VISIBLE
+                        if (result.exceptionOrNull()?.businessCode() == "EMAIL_NOT_VERIFIED") {
+                            dialog.dismiss()
+                            onVerificationRequired()
+                            return@callback
+                        }
+                        setBusy(false)
+                        form.error.setText(if (result.exceptionOrNull() is ReminderTimeElapsed) {
+                            R.string.task_editor_reminder_elapsed
+                        } else R.string.task_editor_save_error)
+                        form.error.visibility = View.VISIBLE
                     }
                 }
             }
@@ -148,19 +161,25 @@ internal object EditTaskDialog {
         }
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_DESTROY) dialog.dismiss() }
         activity.lifecycle.addObserver(observer)
-        dialog.setOnDismissListener { activity.lifecycle.removeObserver(observer) }
+        dialog.setOnDismissListener {
+            activity.lifecycle.removeObserver(observer)
+            pickerDialog?.dismiss()
+        }
         dialog.setOnShowListener {
             val display = activity.resources.displayMetrics
             val width = minOf(display.widthPixels - dp(48), dp(560))
-            form.content.layoutParams = (form.content.layoutParams as LinearLayout.LayoutParams).apply { weight = 0f; height = -2 }
+            form.content.layoutParams = form.content.layoutParams.apply { height = ViewGroup.LayoutParams.WRAP_CONTENT }
             form.content.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
             form.content.layoutParams = form.content.layoutParams.apply {
                 height = minOf(form.content.measuredHeight, (display.heightPixels * 0.5f).toInt())
             }
-            dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-            dialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+            dialog.window?.apply {
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+                resizeForKeyboard()
+            }
         }
         renderDate(); renderPriorities(); dialog.show()
+        return dialog
     }
 }

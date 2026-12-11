@@ -108,7 +108,19 @@ private fun Row.values() = ContentValues().also { values ->
     }
 }
 
-internal class AccountWorkspace(val uid: String, val database: AppDatabase) : AutoCloseable {
+private const val CACHED_SHARED_CATEGORIES = """
+    SELECT c.id FROM categories c JOIN category_members m ON m.category_id=c.id
+    WHERE c.id<>? AND m.user_uid=? AND m.status='ACTIVE' AND (
+        c.owner_uid<>m.user_uid OR EXISTS(SELECT 1 FROM category_members other
+            WHERE other.category_id=c.id AND other.user_uid<>c.owner_uid AND other.status='ACTIVE')
+    )
+"""
+
+internal class AccountWorkspace(
+    val uid: String,
+    val database: AppDatabase,
+    private val currentEmailVerification: (() -> Boolean)? = null
+) : AutoCloseable {
     init { require(uid.isNotBlank() && !uid.startsWith("local:")) }
     val sql get() = database.openHelper.writableDatabase
     private val keys = mapOf(
@@ -121,6 +133,43 @@ internal class AccountWorkspace(val uid: String, val database: AppDatabase) : Au
     fun <T> transaction(action: () -> T): T = database.runInTransaction(java.util.concurrent.Callable(action))
     override fun close() = database.close()
 
+    val emailVerified: Boolean get() = currentEmailVerification?.invoke() ?: (
+        sql.rows("SELECT email_verified FROM users WHERE uid=?", uid).firstOrNull()?.get("email_verified") == 1L
+    )
+
+    fun serverLockedCategoryIds(): Set<String> =
+        sql.rows("SELECT category_id FROM workspace_category_locks").mapTo(mutableSetOf()) { it.string("category_id") }
+
+    fun markCategoryLocked(cid: String): Boolean = cid != defaultCategoryId(uid) && sql.insert(
+        "workspace_category_locks", SQLiteDatabase.CONFLICT_IGNORE, mapOf("category_id" to cid).values()
+    ) != -1L
+
+    fun clearCategoryLock(cid: String): Boolean =
+        sql.delete("workspace_category_locks", "category_id=?", arrayOf(cid)) > 0
+
+    fun rememberUnverifiedCategoryLocks() {
+        if (!emailVerified) {
+            sql.execSQL("INSERT OR IGNORE INTO workspace_category_locks(category_id) $CACHED_SHARED_CATEGORIES",
+                arrayOf(defaultCategoryId(uid), uid))
+        }
+    }
+
+    fun lockedCategoryIds(): Set<String> {
+        val serverLocks = serverLockedCategoryIds()
+        if (emailVerified) return serverLocks
+        return serverLocks + sql.rows(CACHED_SHARED_CATEGORIES, defaultCategoryId(uid), uid).map { it.string("id") }
+    }
+
+    fun isCategoryLocked(cid: String): Boolean = cid in lockedCategoryIds()
+
+    fun requireCategoryAccess(cid: String) {
+        if (isCategoryLocked(cid)) throw WorkspaceRequestError("EMAIL_NOT_VERIFIED")
+    }
+
+    fun requireVerifiedEmail() {
+        if (!emailVerified) throw WorkspaceRequestError("EMAIL_NOT_VERIFIED")
+    }
+
     fun upsert(table: String, row: Row) {
         val allowed = columns.getOrPut(table) { sql.rows("PRAGMA table_info($table)").map { it.string("name") }.toSet() }
         val filtered = row.filterKeys { it in allowed }
@@ -132,9 +181,9 @@ internal class AccountWorkspace(val uid: String, val database: AppDatabase) : Au
         }
     }
 
-    fun home(): List<HomeTask> {
+    fun home(locked: Set<String> = lockedCategoryIds()): List<HomeTask> {
         val queue = commands().groupBy { it.string("category_id") }
-        return database.tasks().homeTasks(uid).map { task ->
+        return database.tasks().homeTasks(uid).filterNot { it.categoryId in locked }.map { task ->
             val pending = queue[task.categoryId].orEmpty().filter {
                 it.string("entity_id").substringBefore('/') == task.id || it.string("entity_type") == "CATEGORY"
             }
@@ -148,19 +197,22 @@ internal class AccountWorkspace(val uid: String, val database: AppDatabase) : Au
         }
     }
 
-    fun categories(): List<WorkspaceCategory> = sql.rows("""
-        SELECT c.*, m.role, u.full_name
-        FROM categories c JOIN category_members m ON m.category_id=c.id
-        JOIN users u ON u.uid=c.owner_uid
-        WHERE c.deleted_at IS NULL AND c.name_key<>'' AND m.user_uid=? AND m.status='ACTIVE' ORDER BY c.name
-    """.trimIndent(), uid).map {
-        WorkspaceCategory(CategoryRef(WorkspaceRef(uid), it.string("id")), it.string("name"),
-            it.string("role"), it.string("full_name"), it.long("revision"), it["color"] as? String, it["icon"] as? String)
+    fun categories(locked: Set<String> = lockedCategoryIds()): List<WorkspaceCategory> {
+        return sql.rows("""
+            SELECT c.*, m.role, u.full_name
+            FROM categories c JOIN category_members m ON m.category_id=c.id
+            JOIN users u ON u.uid=c.owner_uid
+            WHERE c.deleted_at IS NULL AND c.name_key<>'' AND m.user_uid=? AND m.status='ACTIVE' ORDER BY c.name
+        """.trimIndent(), uid).filterNot { it.string("id") in locked }.map {
+            WorkspaceCategory(CategoryRef(WorkspaceRef(uid), it.string("id")), it.string("name"),
+                it.string("role"), it.string("full_name"), it.long("revision"), it["color"] as? String, it["icon"] as? String)
+        }
     }
 
     fun category(cid: String) = sql.rows("SELECT * FROM categories WHERE id=?", cid).singleOrNull()
     fun role(cid: String) = database.tasks().role(cid, uid)
     fun requireRole(cid: String, vararg roles: String) {
+        requireCategoryAccess(cid)
         check(role(cid) in roles) { "Bạn không có quyền thực hiện thao tác này." }
     }
 
@@ -242,12 +294,30 @@ internal class AccountWorkspace(val uid: String, val database: AppDatabase) : Au
         ) ORDER BY rowid
     """.trimIndent(), uid, defaultCategoryId(uid))
 
-    fun nextRunnableCommand(excluded: Set<String>, at: Long): Row? = commandHeads().firstOrNull {
+    private fun availableCommandHeads(): List<Row> {
+        val locked = lockedCategoryIds()
+        val verified = emailVerified
+        return commandHeads().filter {
+            it.string("category_id") !in locked && it["last_error"] != "EMAIL_NOT_VERIFIED" &&
+                (verified || it["entity_type"] != "PARTICIPANT")
+        }
+    }
+
+    fun nextRunnableCommand(excluded: Set<String>, at: Long): Row? = availableCommandHeads().firstOrNull {
         it.string("category_id") !in excluded && it.long("next_retry_at") <= at
     }
 
     fun nextCommandAt(at: Long = now): Long? =
-        commandHeads().minOfOrNull { maxOf(at, it.long("next_retry_at")) }
+        availableCommandHeads().minOfOrNull { maxOf(at, it.long("next_retry_at")) }
+
+    fun holdCommandForVerification(command: Row) {
+        sql.execSQL("""UPDATE sync_queue SET status='PENDING',last_error='EMAIL_NOT_VERIFIED',next_retry_at=NULL
+            WHERE actor_uid=? AND operation_id=?""", arrayOf(uid, command["operation_id"]))
+    }
+
+    fun resumeCommandsAfterVerification() {
+        sql.execSQL("UPDATE sync_queue SET last_error=NULL WHERE actor_uid=? AND last_error='EMAIL_NOT_VERIFIED'", arrayOf(uid))
+    }
 
     fun enqueue(
         cid: String, type: String, id: String, kind: String, base: Long, payload: Row = emptyMap(),
@@ -412,6 +482,7 @@ internal class AccountWorkspace(val uid: String, val database: AppDatabase) : Au
 
     fun dropCategory(cid: String) = transaction {
         if (hasUnconfirmedCategoryPurge(cid)) return@transaction false
+        clearCategoryLock(cid)
         sql.execSQL("DELETE FROM categories WHERE id=?", arrayOf(cid))
         invalidateSnapshot(cid)
         sql.execSQL("DELETE FROM sync_queue WHERE actor_uid=? AND category_id=?", arrayOf(uid, cid))
@@ -484,6 +555,7 @@ internal class AccountWorkspace(val uid: String, val database: AppDatabase) : Au
 
     fun trash(): List<TrashTask> {
         val result = mutableListOf<TrashTask>()
+        val locked = lockedCategoryIds()
         val definitions = listOf(
             Triple("CATEGORY", "categories c", "c.id AS id,c.name AS title,c.name AS category,c.deleted_at,c.id AS cid,c.revision,NULL AS parent"),
             Triple("TASK", "tasks t JOIN categories c ON c.id=t.category_id",
@@ -496,7 +568,8 @@ internal class AccountWorkspace(val uid: String, val database: AppDatabase) : Au
             val parentActive = when (type) { "CATEGORY" -> "1=1"; "TASK" -> "c.deleted_at IS NULL"; else -> "c.deleted_at IS NULL AND t.deleted_at IS NULL" }
             sql.rows("""SELECT $fields,m.role FROM $from JOIN category_members m ON m.category_id=c.id
                     WHERE m.user_uid=? AND m.status='ACTIVE' AND m.role IN ('OWNER','EDITOR')
-                    AND $deleted IS NOT NULL AND $parentActive AND (?<>'CATEGORY' OR c.name_key<>'')""", uid, type).mapTo(result) {
+                    AND $deleted IS NOT NULL AND $parentActive AND (?<>'CATEGORY' OR c.name_key<>'')""", uid, type)
+                .filterNot { it.string("cid") in locked }.mapTo(result) {
                 TrashTask(it.string("id"), it.string("title"), it.string("category").takeUnless { _ -> it.string("cid") == defaultCategoryId(uid) }.orEmpty(), it.long("deleted_at"),
                     it.string("cid"), uid, it.string("role"), type, it["parent"] as String?, it.long("revision"))
             }

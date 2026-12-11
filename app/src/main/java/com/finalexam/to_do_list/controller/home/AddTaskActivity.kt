@@ -3,6 +3,8 @@ package com.finalexam.to_do_list.controller.home
 import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -10,10 +12,12 @@ import android.os.Bundle
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import androidx.activity.OnBackPressedCallback
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
@@ -30,6 +34,19 @@ import java.time.format.DateTimeFormatter
 import java.util.Calendar
 
 class AddTaskActivity : WorkspaceActivity() {
+    companion object {
+        private const val EXTRA_CATEGORY_ID = "categoryId"
+        private const val EXTRA_CATEGORY_UID = "categoryUid"
+
+        internal fun createIntent(context: Context, category: CategoryRef?): Intent =
+            Intent(context, AddTaskActivity::class.java).apply {
+                if (category != null) {
+                    putExtra(EXTRA_CATEGORY_ID, category.id)
+                    putExtra(EXTRA_CATEGORY_UID, category.workspace.uid)
+                }
+            }
+    }
+
     private lateinit var binding: ActivityAddTaskBinding
     private lateinit var model: AddTaskViewModel
     private var dueAt: Long = TaskDefaults.nextMidnight()
@@ -37,9 +54,11 @@ class AddTaskActivity : WorkspaceActivity() {
     private var priority = 2
     private var repeatType = "NONE"
     private lateinit var repository: UnifiedTaskRepository
+    private val dialogs by lazy { WorkspaceDialogs(this) }
     private var session: AccountSession? = null
     private var categoryNames = emptyList<WorkspaceCategory>()
     private lateinit var category: WorkspaceCategory
+    private var categoryToRestore: String? = null
     private val reminderValues = listOf(null, 0L, 5L, 15L, 30L, 60L, 1440L)
     private val reminderLabels = arrayOf("Không nhắc", "Đúng giờ", "Trước 5 phút", "Trước 15 phút", "Trước 30 phút", "Trước 1 giờ", "Trước 1 ngày")
 
@@ -52,11 +71,19 @@ class AddTaskActivity : WorkspaceActivity() {
         repository = UnifiedTaskRepository.get(this)
         val current = AccountSession.current(this) ?: run { openEntrance(); return }
         session = current
-        val selectedId = savedInstanceState?.takeIf { it.getString("categoryUid") == current.uid }?.getString("category")
+        categoryToRestore = if (savedInstanceState != null) {
+            savedInstanceState.takeIf { it.getString("categoryUid") == current.uid }?.getString("category")
+        } else {
+            intent.takeIf { it.getStringExtra(EXTRA_CATEGORY_UID) == current.uid }?.getStringExtra(EXTRA_CATEGORY_ID)
+        }
         val blank = WorkspaceCategory(CategoryRef(WorkspaceRef(current.uid), ""), "", "OWNER")
         category = blank
         categoryNames = listOf(category)
         var optionsLoaded = false
+        var categoryLoad = 0
+        var checkingDestination = false
+        var unavailableDestination: WorkspaceCategory? = null
+        var destinationNeedsVerification = false
         priority = savedInstanceState?.getInt("priority", 2) ?: 2
         repeatType = savedInstanceState?.getString("repeatType") ?: "NONE"
         dueAt = savedInstanceState?.takeIf { it.containsKey("dueAt") }?.getLong("dueAt")
@@ -64,20 +91,57 @@ class AddTaskActivity : WorkspaceActivity() {
         reminderMinutes = if (savedInstanceState?.getBoolean("noReminder") == true) null
             else savedInstanceState?.getLong("reminderMinutes", 0L) ?: 0L
         setupDropdowns()
-        repository.categories { result ->
-            if (isFinishing || isDestroyed) return@categories
-            if (AccountSession.current(this) !== current) { openEntrance(); return@categories }
-            val categories = result.getOrElse {
-                binding.error.setText(R.string.task_editor_save_error)
-                binding.error.visibility = View.VISIBLE
-                return@categories
+        fun applyCategories(writable: List<WorkspaceCategory>, preferredId: String?, locked: Boolean = false) {
+            val unavailable = preferredId?.takeIf { id -> id.isNotEmpty() && writable.none { it.ref.id == id } }
+                ?.let { id ->
+                    WorkspaceCategory(CategoryRef(WorkspaceRef(current.uid), id), getString(
+                        if (locked) R.string.category_shared_locked else R.string.task_editor_choose_category_again
+                    ), "VIEWER")
+                }
+            val showVerification = locked && unavailable != null &&
+                (!destinationNeedsVerification || unavailable != unavailableDestination)
+            unavailableDestination = unavailable
+            destinationNeedsVerification = locked
+            val options = listOf(blank) + listOfNotNull(unavailable) + writable
+            if (!optionsLoaded || options != categoryNames) {
+                categoryNames = options
+                category = options.firstOrNull { it.ref.id == preferredId } ?: blank
+                binding.categories.adapter = adapter(options.map { it.label })
+                binding.categories.setSelection(options.indexOf(category))
             }
-            categoryNames = listOf(blank) + categories.filter { it.role != "VIEWER" }
-            category = categoryNames.firstOrNull { it.ref.id == selectedId } ?: blank
-            binding.categories.adapter = adapter(categoryNames.map { it.label })
-            binding.categories.setSelection(categoryNames.indexOf(category))
+            checkingDestination = false
             optionsLoaded = true
+            categoryToRestore = null
             binding.save.isEnabled = !saving()
+            if (showVerification) dialogs.showVerificationRequired()
+        }
+        fun refreshCategories() {
+            val generation = ++categoryLoad
+            repository.categories { result ->
+                if (isFinishing || isDestroyed || generation != categoryLoad) return@categories
+                if (AccountSession.current(this) !== current) { openEntrance(); return@categories }
+                val categories = result.getOrElse {
+                    checkingDestination = false
+                    binding.error.setText(R.string.task_editor_save_error)
+                    binding.error.visibility = View.VISIBLE
+                    binding.save.isEnabled = optionsLoaded && !saving()
+                    return@categories
+                }
+                val writable = categories.filter { it.role != "VIEWER" }
+                val preferredId = if (optionsLoaded) category.ref.id else categoryToRestore
+                if (preferredId.isNullOrBlank() || writable.any { it.ref.id == preferredId }) {
+                    applyCategories(writable, preferredId)
+                } else {
+                    checkingDestination = true
+                    binding.save.isEnabled = false
+                    repository.categoryLocked(preferredId) { access ->
+                        if (isFinishing || isDestroyed || generation != categoryLoad) return@categoryLocked
+                        if (AccountSession.current(this) !== current) { openEntrance(); return@categoryLocked }
+                        if (optionsLoaded && category.ref.id != preferredId) applyCategories(writable, category.ref.id)
+                        else applyCategories(writable, preferredId, access.getOrDefault(false))
+                    }
+                }
+            }
         }
         binding.close.setOnClickListener { if (!saving()) finish() }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -92,12 +156,20 @@ class AddTaskActivity : WorkspaceActivity() {
                 }.setNegativeButton("Hủy", null).show()
         }
         binding.save.setOnClickListener {
+            if (!optionsLoaded || checkingDestination) return@setOnClickListener
+            if (category == unavailableDestination) {
+                if (destinationNeedsVerification) dialogs.showVerificationRequired()
+                else {
+                    binding.error.setText(R.string.task_editor_choose_category_again)
+                    binding.error.visibility = View.VISIBLE
+                }
+                return@setOnClickListener
+            }
             if (binding.taskTitle.text.toString().trim().isEmpty()) {
                 binding.taskTitle.error = getString(R.string.task_editor_title_error)
                 binding.taskTitle.requestFocus()
                 return@setOnClickListener
             }
-            if (!optionsLoaded) return@setOnClickListener
             model.save { saved ->
                 repository.create(binding.taskTitle.text.toString(), binding.description.text.toString(), category,
                     priority, dueAt, reminderMinutes, repeatType, saved)
@@ -106,12 +178,13 @@ class AddTaskActivity : WorkspaceActivity() {
         renderChoices()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch { WorkspaceSync.changes.collect { refreshCategories() } }
                 model.state.collect { state ->
                     if (state == AddTaskViewModel.SaveState.SAVED) {
                         setResult(RESULT_OK); finish()
                     } else {
                         val busy = state == AddTaskViewModel.SaveState.SAVING
-                        binding.save.isEnabled = !busy && optionsLoaded
+                        binding.save.isEnabled = !busy && optionsLoaded && !checkingDestination
                         binding.close.isEnabled = !busy
                         binding.taskTitle.isEnabled = !busy
                         binding.description.isEnabled = !busy
@@ -120,8 +193,18 @@ class AddTaskActivity : WorkspaceActivity() {
                         binding.categories.isEnabled = !busy
                         binding.repeats.isEnabled = !busy
                         binding.save.setText(if (busy) R.string.task_editor_saving else R.string.task_editor_save)
-                        binding.error.visibility = if (state == AddTaskViewModel.SaveState.ERROR) View.VISIBLE else View.GONE
-                        if (state == AddTaskViewModel.SaveState.ERROR) binding.error.setText(R.string.task_editor_save_error)
+                        val message = when (state) {
+                            AddTaskViewModel.SaveState.ERROR -> R.string.task_editor_save_error
+                            AddTaskViewModel.SaveState.ELAPSED_REMINDER -> R.string.task_editor_reminder_elapsed
+                            else -> null
+                        }
+                        binding.error.visibility = if (message == null) View.GONE else View.VISIBLE
+                        message?.let { binding.error.setText(it) }
+                        if (state == AddTaskViewModel.SaveState.VERIFICATION_REQUIRED) {
+                            model.consumeVerificationRequest()
+                            refreshCategories()
+                            dialogs.showVerificationRequired()
+                        }
                     }
                 }
             }
@@ -142,7 +225,7 @@ class AddTaskActivity : WorkspaceActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         if (!::category.isInitialized) return
-        outState.putString("category", category.ref.id)
+        outState.putString("category", categoryToRestore ?: category.ref.id)
         outState.putString("categoryUid", category.ref.workspace.uid)
         outState.putInt("priority", priority)
         outState.putString("repeatType", repeatType)
@@ -219,9 +302,16 @@ class AddTaskActivity : WorkspaceActivity() {
             }
             isSelected = selected; isFocusable = true
             accessibilityDelegate = object : View.AccessibilityDelegate() {
-                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                     super.onInitializeAccessibilityNodeInfo(host, info)
-                    info.className = "android.widget.RadioButton"; info.isCheckable = true; info.isChecked = selected
+                    info.className = "android.widget.RadioButton"
+                    info.isCheckable = true
+                    val checkedState = if (selected) {
+                        AccessibilityNodeInfoCompat.CHECKED_STATE_TRUE
+                    } else {
+                        AccessibilityNodeInfoCompat.CHECKED_STATE_FALSE
+                    }
+                    AccessibilityNodeInfoCompat.wrap(info).setChecked(checkedState)
                 }
             }
             setOnClickListener { if (!saving()) onClick() }
