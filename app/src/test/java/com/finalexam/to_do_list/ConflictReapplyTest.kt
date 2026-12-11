@@ -165,7 +165,7 @@ class ConflictReapplyTest {
         val dbName = AppDatabase.accountFileName(accountId)
         try {
             AccountWorkspace(accountId, AppDatabase.accountBuilder(context, accountId).allowMainThreadQueries().build()).use { store ->
-                store.database.users().upsert(UserEntity(accountId, "a@example.test", "a@example.test", "A"))
+                store.database.users().upsert(UserEntity(accountId, "a@example.test", "a@example.test", "A", emailVerified = true))
                 val cid = if (useDefault) defaultCategoryId(accountId) else uuid()
                 val taskId = uuid()
                 val category = mapOf("id" to cid, "owner_uid" to accountId,

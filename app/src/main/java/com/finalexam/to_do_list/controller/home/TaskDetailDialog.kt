@@ -22,24 +22,35 @@ import com.finalexam.to_do_list.R
 import com.finalexam.to_do_list.databinding.DialogTaskDetailBinding
 import com.finalexam.to_do_list.model.local.relation.HomeTask
 import com.finalexam.to_do_list.model.repository.UnifiedTaskRepository
+import com.finalexam.to_do_list.model.repository.businessCode
 import com.finalexam.to_do_list.util.TaskDetailText
 import com.finalexam.to_do_list.view.setCompletedTitleStyle
 
 /** Figma detail content adapted to a floating window. */
 internal object TaskDetailDialog {
     class OpenDialog(val dialog: AlertDialog, private val target: HomeTask, private val update: (HomeTask) -> Unit) {
-        fun refresh(tasks: List<HomeTask>) {
-            tasks.firstOrNull { it.id == target.id && it.workspaceUid == target.workspaceUid }?.let(update)
+        fun refresh(tasks: List<HomeTask>, lockedCategoryIds: Set<String>) {
+            if (target.categoryId in lockedCategoryIds) dialog.dismiss()
+            else tasks.firstOrNull { it.id == target.id && it.workspaceUid == target.workspaceUid }?.let(update)
         }
     }
 
     fun show(activity: ComponentActivity, initialTask: HomeTask, repository: UnifiedTaskRepository,
              onEdit: (HomeTask) -> Unit, onDelete: (AlertDialog, HomeTask) -> Unit, onChanged: () -> Unit,
-             onDismissed: (AlertDialog) -> Unit): OpenDialog {
+             onVerificationRequired: () -> Unit, onDismissed: (AlertDialog) -> Unit): OpenDialog {
         var task = initialTask
         val binding = DialogTaskDetailBinding.inflate(activity.layoutInflater)
         val dialog = AlertDialog.Builder(activity).create()
         dialog.setView(binding.root, 0, 0, 0, 0)
+        var subtaskDialog: AlertDialog? = null
+        fun verificationRequired(failure: Throwable?): Boolean {
+            if (failure?.businessCode() != "EMAIL_NOT_VERIFIED") return false
+            if (dialog.isShowing) {
+                dialog.dismiss()
+                onVerificationRequired()
+            }
+            return true
+        }
         fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()
         fun newBadge() = TextView(activity).apply {
             textSize = 11f; gravity = Gravity.CENTER
@@ -88,7 +99,7 @@ internal object TaskDetailDialog {
 
         fun showSubtasks() {
             repository.subtasks(task) { result ->
-                if (activity.isFinishing || activity.isDestroyed) return@subtasks
+                if (activity.isFinishing || activity.isDestroyed || !dialog.isShowing) return@subtasks
                 result.fold({ items ->
                     binding.subtaskList.removeAllViews()
                     if (items.isEmpty()) {
@@ -102,10 +113,13 @@ internal object TaskDetailDialog {
                         lateinit var editSubtask: () -> Unit
                         editSubtask = {
                             val input = EditText(activity).apply { setSingleLine(true); setText(subtask.title); setSelection(text.length); filters = arrayOf(android.text.InputFilter.LengthFilter(200)) }
-                            AlertDialog.Builder(activity).setTitle("Sửa công việc con").setView(input)
+                            subtaskDialog = AlertDialog.Builder(activity).setTitle("Sửa công việc con").setView(input)
                                 .setNegativeButton("Hủy", null).setPositiveButton("Lưu") { _, _ ->
                                     repository.changeSubtask(task, subtask, input.text.toString(), subtask.isDone) { changed ->
-                                        if (changed.isSuccess) showSubtasks() else binding.error.apply { visibility = View.VISIBLE; text = "Không thể sửa công việc con." }
+                                        if (changed.isSuccess) showSubtasks()
+                                        else if (!verificationRequired(changed.exceptionOrNull())) binding.error.apply {
+                                            visibility = View.VISIBLE; text = "Không thể sửa công việc con."
+                                        }
                                     }
                                 }.show()
                         }
@@ -115,8 +129,10 @@ internal object TaskDetailDialog {
                             setOnCheckedChangeListener { _, checked ->
                                 isEnabled = false
                                 repository.changeSubtask(task, subtask, subtask.title, checked) { changed ->
-                                    if (changed.isFailure) binding.error.apply { visibility = View.VISIBLE; text = "Không thể cập nhật công việc con." }
-                                    else showSubtasks()
+                                    if (changed.isSuccess) showSubtasks()
+                                    else if (!verificationRequired(changed.exceptionOrNull())) binding.error.apply {
+                                        visibility = View.VISIBLE; text = "Không thể cập nhật công việc con."
+                                    }
                                 }
                             }
                         }
@@ -131,11 +147,14 @@ internal object TaskDetailDialog {
                             text = "Xóa"; textSize = 12f; setTextColor(Color.rgb(190, 66, 82)); gravity = Gravity.CENTER
                             setPadding(dp(8), dp(8), dp(4), dp(8)); isClickable = true
                             setOnClickListener {
-                                AlertDialog.Builder(activity).setMessage("Xóa công việc con này?")
+                                subtaskDialog = AlertDialog.Builder(activity).setMessage("Xóa công việc con này?")
                                     .setNegativeButton("Hủy", null)
                                     .setPositiveButton("Xóa") { _, _ ->
                                         repository.changeSubtask(task, subtask, null, subtask.isDone) { deleted ->
-                                            if (deleted.isSuccess) showSubtasks() else binding.error.apply { visibility = View.VISIBLE; text = "Không thể xóa công việc con." }
+                                            if (deleted.isSuccess) showSubtasks()
+                                            else if (!verificationRequired(deleted.exceptionOrNull())) binding.error.apply {
+                                                visibility = View.VISIBLE; text = "Không thể xóa công việc con."
+                                            }
                                         }
                                     }.show()
                             }
@@ -145,11 +164,15 @@ internal object TaskDetailDialog {
                         }
                         binding.subtaskList.addView(row, LinearLayout.LayoutParams(-1, -2))
                     }
-                }, { binding.error.apply { visibility = View.VISIBLE; text = "Không thể tải công việc con." } })
+                }, {
+                    if (!verificationRequired(it)) binding.error.apply {
+                        visibility = View.VISIBLE; text = "Không thể tải công việc con."
+                    }
+                })
             }
         }
         binding.addSubtask.setOnClickListener {
-            WorkspaceDialogs(activity).form(
+            subtaskDialog = WorkspaceDialogs(activity).form(
                 title = activity.getString(R.string.subtask_add_title),
                 label = activity.getString(R.string.subtask_name),
                 submitLabel = activity.getString(R.string.subtask_add_action),
@@ -164,12 +187,11 @@ internal object TaskDetailDialog {
                         finish(null)
                         showSubtasks()
                     }, {
-                        finish(activity.getString(R.string.subtask_add_error))
+                        if (!verificationRequired(it)) finish(activity.getString(R.string.subtask_add_error))
                     })
                 }
             }
         }
-        showSubtasks()
         binding.complete.accessibilityDelegate = object : View.AccessibilityDelegate() {
             override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                 super.onInitializeAccessibilityNodeInfo(host, info)
@@ -185,7 +207,9 @@ internal object TaskDetailDialog {
             binding.participant.setOnClickListener {
                 repository.participant(task) { result ->
                     if (result.isSuccess) { dialog.dismiss(); onChanged() }
-                    else { binding.error.visibility = View.VISIBLE; binding.error.text = "Không thể cập nhật người nhận." }
+                    else if (!verificationRequired(result.exceptionOrNull())) {
+                        binding.error.visibility = View.VISIBLE; binding.error.text = "Không thể cập nhật người nhận."
+                    }
                 }
             }
             binding.participant.append("\nChạm để tự nhận hoặc rút")
@@ -202,7 +226,7 @@ internal object TaskDetailDialog {
             repository.toggle(task) { result ->
                 if (activity.isFinishing || activity.isDestroyed) return@toggle
                 if (result.isSuccess) { dialog.dismiss(); onChanged() }
-                else if (dialog.isShowing) {
+                else if (dialog.isShowing && !verificationRequired(result.exceptionOrNull())) {
                     binding.error.visibility = View.VISIBLE
                     binding.complete.isEnabled = true; binding.complete.alpha = 1f
                     binding.edit.isEnabled = true; binding.delete.isEnabled = true
@@ -217,6 +241,7 @@ internal object TaskDetailDialog {
         activity.lifecycle.addObserver(observer)
         dialog.setOnDismissListener {
             activity.lifecycle.removeObserver(observer)
+            subtaskDialog?.dismiss()
             onDismissed(dialog)
         }
         dialog.setOnShowListener {
@@ -231,6 +256,7 @@ internal object TaskDetailDialog {
             dialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         dialog.show()
+        showSubtasks()
         return OpenDialog(dialog, initialTask) { latest ->
             if (task.done != latest.done) {
                 task = latest

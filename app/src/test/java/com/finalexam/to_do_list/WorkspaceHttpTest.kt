@@ -93,6 +93,19 @@ class WorkspaceHttpTest {
         }
     }
 
+    @Test fun distinguishesCategoryLockFromVerificationNeededForOneCommand() {
+        fun failure(details: String) = assertThrows(WorkspaceRequestError::class.java) {
+            WorkspaceHttp(endpoint, "account", { _, _ -> "token" }, client {
+                reply(it, 409, """{"business_code":"EMAIL_NOT_VERIFIED"$details}""")
+            }).call(command)
+        }
+        val category = failure(""","category_locked":true""")
+        assertEquals("EMAIL_NOT_VERIFIED", category.businessCode())
+        assertTrue(category.categoryLocked)
+        assertFalse(category.isTransientWorkspaceFailure)
+        assertFalse(failure("").categoryLocked)
+    }
+
     @Test fun retryAfterFromServiceSurvivesErrorDecoding() {
         for (status in listOf(429, 503)) {
             val workspace = WorkspaceHttp(endpoint, "account", { _, _ -> "token" }, client {

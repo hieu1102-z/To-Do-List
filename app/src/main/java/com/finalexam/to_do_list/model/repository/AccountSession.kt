@@ -50,7 +50,12 @@ internal class AccountSessions(
     fun <T> access(context: Context, expected: AccountSession, work: AccountWorkspace.() -> T): T =
         synchronized(lock) {
             check(current(context) === expected) { "Phiên đăng nhập đã thay đổi." }
-            AccountWorkspace(expected.uid, AppDatabase.accountBuilder(context, expected.uid).build()).use(work)
+            AccountWorkspace(expected.uid, AppDatabase.accountBuilder(context, expected.uid).build()) {
+                authenticated(context)?.let { it.uid == expected.uid && it.emailVerified } == true
+            }.use { store ->
+                store.rememberUnverifiedCategoryLocks()
+                store.work()
+            }
         }
 
     fun prepare(context: Context, uid: String, confirmed: Boolean): AccountCache.Pending? = synchronized(lock) {

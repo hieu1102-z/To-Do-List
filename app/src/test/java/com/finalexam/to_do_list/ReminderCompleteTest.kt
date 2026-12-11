@@ -42,6 +42,7 @@ class ReminderCompleteTest : DatabaseTestBase() {
     @Test fun editorCanComplete() {
         task()
         user("editor")
+        execute("UPDATE users SET email_verified=1 WHERE uid='editor'")
         member("editor", role = "EDITOR")
         val store = AccountWorkspace("editor", database)
 
@@ -54,6 +55,7 @@ class ReminderCompleteTest : DatabaseTestBase() {
     @Test fun deniesReadOnly() {
         task()
         user("viewer")
+        execute("UPDATE users SET email_verified=1 WHERE uid='viewer'")
         member("viewer", role = "VIEWER")
         val viewer = AccountWorkspace("viewer", database)
         val outsider = AccountWorkspace("outsider", database)

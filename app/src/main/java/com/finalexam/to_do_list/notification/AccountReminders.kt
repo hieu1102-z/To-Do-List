@@ -45,12 +45,14 @@ internal object AccountReminders {
         isCurrentAccount: () -> Boolean = { true },
     ) {
         val uid = store.uid
+        val locked = store.lockedCategoryIds()
         val active = if (NotificationPreferences.isEnabled(context)) store.sql.rows("""
-            SELECT t.id,r.remind_at FROM task_reminders r JOIN tasks t ON t.id=r.task_id
+            SELECT t.id,t.category_id,r.remind_at FROM task_reminders r JOIN tasks t ON t.id=r.task_id
             JOIN categories c ON c.id=t.category_id JOIN category_members m ON m.category_id=c.id AND m.user_uid=r.user_uid
             WHERE r.user_uid=? AND m.status='ACTIVE' AND r.deleted_at IS NULL AND r.is_enabled=1
               AND t.deleted_at IS NULL AND c.deleted_at IS NULL AND t.is_done=0
-        """.trimIndent(), uid).associate { it.string("id") to it.long("remind_at") } else emptyMap()
+        """.trimIndent(), uid).filterNot { it.string("category_id") in locked }
+            .associate { it.string("id") to it.long("remind_at") } else emptyMap()
         val preferences = prefs(context)
         val tracked = trackedReminders(preferences, uid)
         val placed = registrations.getOrPut(uid) { mutableMapOf() }

@@ -17,7 +17,7 @@ sealed interface RegisterState {
 }
 
 /** Only account/result state survives configuration changes; never passwords. */
-class RegisterViewModel(private val auth: AuthRepository, verificationOnly: Boolean = false) : ViewModel() {
+class RegisterViewModel(private val auth: AuthRepository, private val verificationOnly: Boolean = false) : ViewModel() {
     private val mutableState = MutableStateFlow<RegisterState>(
         auth.user?.takeIf { verificationOnly }?.let { RegisterState.Created(RegistrationResult(it, true, false)) }
             ?: RegisterState.Idle)
@@ -50,7 +50,7 @@ class RegisterViewModel(private val auth: AuthRepository, verificationOnly: Bool
 
     fun refreshVerification() {
         val current = mutableState.value as? RegisterState.Created ?: return
-        if (current.busy || current.account.user.emailVerified) return
+        if (current.busy || (current.account.user.emailVerified && !verificationOnly)) return
         mutableState.value = current.copy(busy = true, failure = null, notice = null)
         auth.reloadVerification { result ->
             val now = mutableState.value as? RegisterState.Created ?: return@reloadVerification

@@ -13,10 +13,12 @@ import com.finalexam.to_do_list.R
 import com.finalexam.to_do_list.databinding.DialogDeleteTaskBinding
 import com.finalexam.to_do_list.model.local.relation.HomeTask
 import com.finalexam.to_do_list.model.repository.UnifiedTaskRepository
+import com.finalexam.to_do_list.model.repository.businessCode
 
 /** Confirmation UI based on the supplied reference; the selected task ID is the delete target. */
 internal object DeleteTaskDialog {
-    fun show(activity: ComponentActivity, task: HomeTask, repository: UnifiedTaskRepository, onDeleted: () -> Unit) {
+    fun show(activity: ComponentActivity, task: HomeTask, repository: UnifiedTaskRepository,
+             onVerificationRequired: () -> Unit, onDeleted: () -> Unit): AlertDialog {
         val binding = DialogDeleteTaskBinding.inflate(activity.layoutInflater)
         val dialog = AlertDialog.Builder(activity).create()
         dialog.setView(binding.root, 0, 0, 0, 0)
@@ -38,6 +40,10 @@ internal object DeleteTaskDialog {
             repository.delete(task) { result ->
                 if (activity.isFinishing || activity.isDestroyed) return@delete
                 if (result.isSuccess) { dialog.dismiss(); onDeleted() }
+                else if (dialog.isShowing && result.exceptionOrNull()?.businessCode() == "EMAIL_NOT_VERIFIED") {
+                    dialog.dismiss()
+                    onVerificationRequired()
+                }
                 else if (dialog.isShowing) { setBusy(false); binding.error.visibility = View.VISIBLE }
             }
         }
@@ -57,5 +63,6 @@ internal object DeleteTaskDialog {
             dialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         dialog.show()
+        return dialog
     }
 }

@@ -1,6 +1,7 @@
 package com.finalexam.to_do_list.controller.home
 
 import android.app.AlertDialog
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
@@ -26,6 +27,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.finalexam.to_do_list.R
+import com.finalexam.to_do_list.controller.auth.RegisterActivity
 import com.finalexam.to_do_list.databinding.DialogWorkspaceBinding
 import com.finalexam.to_do_list.databinding.ViewSyncConflictCardBinding
 import com.finalexam.to_do_list.databinding.ViewWorkspaceNoticeBinding
@@ -43,6 +45,21 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
     private val cancelLabel get() = activity.getString(R.string.task_delete_cancel)
     private val active get() = !activity.isFinishing && !activity.isDestroyed
     private var notice: ViewWorkspaceNoticeBinding? = null
+    private var verificationDialog: AlertDialog? = null
+
+    fun showVerificationRequired(onOpen: () -> Unit = {}) {
+        if (verificationDialog?.isShowing == true) return
+        verificationDialog = show(
+            title = activity.getString(R.string.verify_email_title),
+            message = activity.getString(R.string.sharing_verification_required),
+            primary = Action(activity.getString(R.string.verify_email_title)) {
+                onOpen()
+                activity.startActivity(Intent(activity, RegisterActivity::class.java)
+                    .putExtra(RegisterActivity.EXTRA_VERIFY_ONLY, true))
+            },
+            secondary = Action(activity.getString(R.string.sharing_verify_later), Tone.NEUTRAL) {}
+        )
+    }
 
     fun show(
         title: String,
@@ -60,9 +77,9 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
         extra?.let { binding.extra.bind(it, dialog) }
     }
 
-    fun conflictChoices(choices: List<ConflictChoice>) {
+    fun conflictChoices(choices: List<ConflictChoice>): AlertDialog? {
         val message = activity.getString(R.string.workspace_dialog_empty).takeIf { choices.isEmpty() }
-        panel(activity.getString(R.string.sync_conflict_list_title), message) { dialog, binding ->
+        return panel(activity.getString(R.string.sync_conflict_list_title), message) { dialog, binding ->
             binding.secondary.bind(Action(closeLabel, Tone.NEUTRAL) {}, dialog)
             choices.forEachIndexed { index, choice ->
                 val card = ViewSyncConflictCardBinding.inflate(activity.layoutInflater, binding.options, false)
@@ -124,9 +141,9 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
     fun confirm(title: String, message: String, action: Action, cancel: String = cancelLabel) =
         show(title, message, action, Action(cancel, Tone.NEUTRAL) {})
 
-    fun choices(title: String, options: List<Pair<String, () -> Unit>>) {
+    fun choices(title: String, options: List<Pair<String, () -> Unit>>): AlertDialog? {
         val message = activity.getString(R.string.workspace_dialog_empty).takeIf { options.isEmpty() }
-        panel(title, message) { dialog, binding ->
+        return panel(title, message) { dialog, binding ->
             binding.secondary.bind(Action(closeLabel, Tone.NEUTRAL) {}, dialog)
             binding.addChoices(options, dialog)
         }
@@ -271,8 +288,8 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
         }
     }
 
-    private fun panel(title: String, message: String?, bind: (AlertDialog, DialogWorkspaceBinding) -> Unit) {
-        if (!active) return
+    private fun panel(title: String, message: String?, bind: (AlertDialog, DialogWorkspaceBinding) -> Unit): AlertDialog? {
+        if (!active) return null
         val binding = DialogWorkspaceBinding.inflate(activity.layoutInflater)
         val dialog = AlertDialog.Builder(activity).create()
         dialog.setView(binding.root, 0, 0, 0, 0)
@@ -290,6 +307,7 @@ internal class WorkspaceDialogs(private val activity: ComponentActivity) {
             }
         }
         dialog.show()
+        return dialog
     }
 
     private fun Button.bind(action: Action, dialog: AlertDialog) {

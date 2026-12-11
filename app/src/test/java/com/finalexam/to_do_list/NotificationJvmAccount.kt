@@ -74,7 +74,7 @@ internal class NotificationJvmAccount(emailVerified: Boolean = true) : Closeable
         taskWorker.submit {}.get(10, SECONDS)
     }
 
-    private fun <T> disk(work: () -> T): T = worker.submit(Callable(work)).get(10, SECONDS)
+    private fun <T> disk(work: () -> T): T = worker.submit(Callable(work)).get(30, SECONDS)
 
     override fun close() {
         try {

@@ -13,8 +13,13 @@ private data class SavedConflict(val kind: String, val draft: Row?, val current:
 
 internal fun AccountWorkspace.syncConflictRows(): List<Row> {
     val queue = commands()
+    val locked = lockedCategoryIds()
+    val verified = emailVerified
     val categoryLabels = mutableMapOf<String, String?>()
-    return queue.filter { it["status"] == "REJECTED" }.map { command ->
+    return queue.filter {
+        it["status"] == "REJECTED" && it.string("category_id") !in locked &&
+            (verified || it["entity_type"] != "PARTICIPANT")
+    }.map { command ->
         val conflict = conflict(command, queue)
         val cid = command.string("category_id")
         val displayContext = if (conflict.kind == "RESTORE") command.restoreDisplayContext() else null
@@ -56,6 +61,8 @@ internal fun AccountWorkspace.reapplyRejectedChange(operationId: String, expecte
         val command = checkNotNull(queue.firstOrNull { it["operation_id"] == operationId && it["status"] == "REJECTED" }) {
             "Bản nháp này không còn khả dụng."
         }
+        val cid = command.string("category_id")
+        requireCategoryAccess(cid)
         val conflict = conflict(command, queue)
         val current = conflict.current
         if (current == null || current.long("revision") != expectedRevision) {
@@ -65,7 +72,6 @@ internal fun AccountWorkspace.reapplyRejectedChange(operationId: String, expecte
             "Các trường đã chọn chưa thể áp dụng. Hãy mở lại bản so sánh."
         }
 
-        val cid = command.string("category_id")
         val type = command.string("entity_type")
         val route = command.string("entity_id")
         val selected = checkNotNull(conflict.draft).filterKeys { it in fields }

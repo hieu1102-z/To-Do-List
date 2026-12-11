@@ -37,7 +37,7 @@ Table users {
     `email_verified IN (0,1)`
   }
 
-  Note: 'Firebase Authentication handles email/password registration, login and password reset. The application stores profile fields and Firebase UID only; no username login, local password or password hash is stored. After registration send verification email; allow resend, reload user and refresh ID token on return. Unverified accounts may use personal features; invitation acceptance requires verified email from a valid Firebase token, never the client profile flag.'
+  Note: 'Firebase Authentication handles email/password registration, login and password reset. The application stores profile fields and Firebase UID only; no username login, local password or password hash is stored. After registration send verification email; allow resend, reload user and refresh ID token on return. Unverified accounts may use personal features. Sharing and access to shared categories require verified email from a valid Firebase token.'
 }
 
 Table categories {
@@ -250,6 +250,12 @@ Table sync_state {
   Note: 'Synchronization checkpoint for an existing category or pending DELETE only. Remove after the category DELETE is acknowledged; remove immediately if its unsent CREATE is cancelled.'
 }
 
+
+Table workspace_category_locks {
+  category_id text [pk, not null]
+
+  Note: 'Per-account local access marker. A locked category may be known only by ID before its first download. Keep cached content and outbox entries until access is confirmed.'
+}
 
 Ref: categories.owner_uid > users.uid [delete: no action]
 Ref: category_members.user_uid > users.uid [delete: no action]

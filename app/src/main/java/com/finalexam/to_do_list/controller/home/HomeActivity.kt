@@ -75,6 +75,8 @@ open class HomeActivity : WorkspaceActivity() {
     private var categoryLabel: String? = null
     private var categoryWritable = true
     private var categoryOptions = emptyList<WorkspaceCategory>()
+    private var lockedCategoryIds = emptySet<String>()
+    private var verifiedForContent = false
     private val workspaceDialogs by lazy { WorkspaceDialogs(this) }
     private val sharing by lazy { SharingDialogs(this, repository, workspaceDialogs) }
     private val categorySettings by lazy { CategorySettingsDialog(this, repository, workspaceDialogs, sharing) }
@@ -93,6 +95,7 @@ open class HomeActivity : WorkspaceActivity() {
     private var pendingReminderIntent: Intent? = null
     private var pendingInvitationUid: String? = null
     private var taskDetailDialog: TaskDetailDialog.OpenDialog? = null
+    private val categoryDialogs = mutableMapOf<AlertDialog, String>()
     private val profileAvatarPicker = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) saveAvatar { file ->
             checkNotNull(contentResolver.openInputStream(uri)).use { source ->
@@ -177,6 +180,7 @@ open class HomeActivity : WorkspaceActivity() {
         applyInsets(binding.root)
         repository = UnifiedTaskRepository.get(this)
         auth = AuthRepository.get(this)
+        verifiedForContent = auth.user?.emailVerified == true
 
         NotificationHelper.createChannel(this)
         requestNotificationPermission()
@@ -186,7 +190,6 @@ open class HomeActivity : WorkspaceActivity() {
         category = savedInstanceState?.getString("category")?.let {
             CategoryRef(WorkspaceRef(savedInstanceState.getString("categoryUid")), it)
         }
-        categoryLabel = savedInstanceState?.getString("categoryLabel")
         categoryWritable = savedInstanceState?.getBoolean("categoryWritable", true) ?: true
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -194,7 +197,6 @@ open class HomeActivity : WorkspaceActivity() {
                     if (isFinishing || isDestroyed || AccountSession.current(this@HomeActivity) !== session) return@collect
                     trashRefresh?.refresh()
                     refreshTasks()
-                    if (selectedNavigation == 2 && !categoryFormOpen) selectCategory()
                 }
             }
         }
@@ -262,7 +264,6 @@ open class HomeActivity : WorkspaceActivity() {
         outState.putString("taskFilter", filter.name)
         outState.putString("category", category?.id)
         outState.putString("categoryUid", category?.workspace?.uid)
-        outState.putString("categoryLabel", categoryLabel)
         outState.putBoolean("categoryWritable", categoryWritable)
         outState.putString("selectedDate", selectedDate?.toString())
         outState.putInt("navigation", selectedNavigation)
@@ -328,7 +329,7 @@ open class HomeActivity : WorkspaceActivity() {
             if (isFinishing || isDestroyed || AccountSession.current(this) !== session) return@loadHome
             loading = false
             result.fold(::applyHomeContent, { failed = true; toast("Không thể đọc dữ liệu. Chạm thông báo để thử lại.") })
-            render()
+            renderCurrentTasks()
             if (reminderRequest != null && pendingReminderIntent === reminderRequest &&
                 lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                 result.onSuccess {
@@ -341,14 +342,38 @@ open class HomeActivity : WorkspaceActivity() {
 
     private fun openReminderTask(request: Intent, tasks: List<HomeTask>) {
         val target = ReminderNotificationIntents.taskTarget(request) ?: return
-        val task = if (target.uid == session?.uid) tasks.firstOrNull { it.id == target.taskId && it.workspaceUid == target.uid }
-            else null
-        if (task == null) toast(getString(R.string.reminder_task_unavailable)) else showTaskDetail(task)
+        val current = session
+        if (target.uid != current?.uid) {
+            toast(getString(R.string.reminder_task_unavailable))
+            return
+        }
+        val task = tasks.firstOrNull { it.id == target.taskId && it.workspaceUid == target.uid }
+        if (task != null) {
+            showTaskDetail(task)
+            return
+        }
+        repository.lockedReminderTask(target.taskId) { result ->
+            if (isFinishing || isDestroyed || pendingReminderIntent != null || AccountSession.current(this) !== current) {
+                return@lockedReminderTask
+            }
+            if (result.getOrDefault(false)) sharing.showVerificationRequired()
+            else toast(getString(R.string.reminder_task_unavailable))
+        }
     }
 
     private fun applyHomeContent(content: HomeContent) {
+        val newLocks = content.lockedCategoryIds.any { it !in lockedCategoryIds }
+        lockedCategoryIds = content.lockedCategoryIds
+        val verified = auth.user?.emailVerified == true
+        if (verifiedForContent && !verified) categorySettings.dismiss()
+        verifiedForContent = verified
+        sharing.dismissProtectedContent(lockedCategoryIds, newLocks)
+        categoryDialogs.entries.removeAll { (dialog, cid) ->
+            if (cid in lockedCategoryIds) dialog.dismiss()
+            !dialog.isShowing
+        }
         tasks = content.tasks
-        taskDetailDialog?.refresh(tasks)
+        taskDetailDialog?.refresh(tasks, lockedCategoryIds)
         updateCategoryOptions(content.categories)
         reminderRefresh?.invoke()
     }
@@ -376,6 +401,7 @@ open class HomeActivity : WorkspaceActivity() {
         popup.menu.setGroupCheckable(0, true, true)
         popup.setOnMenuItemClickListener { item ->
             val selected = options.getOrNull(item.itemId - 1)?.ref
+            if (selected != null && !requireCategoryAccess(selected.id)) return@setOnMenuItemClickListener true
             selectHomeCategory(categoryOptions.firstOrNull { it.ref == selected })
             render()
             true
@@ -501,6 +527,7 @@ open class HomeActivity : WorkspaceActivity() {
     }
 
     private fun showHomeScreen(item: WorkspaceCategory? = null) {
+        if (item != null && !requireCategoryAccess(item.ref.id, item.role != "OWNER")) return
         selectedNavigation = 0
         trashRefresh = null
         selectHomeCategory(item)
@@ -621,7 +648,7 @@ open class HomeActivity : WorkspaceActivity() {
                     setOnClickListener {
                         isEnabled = false
                         repository.toggle(task) { result ->
-                            if (result.isFailure) showTaskUpdateError(task)
+                            if (result.isFailure) showTaskUpdateError(task, result.exceptionOrNull())
                             refreshTasks()
                         }
                     }
@@ -767,7 +794,7 @@ open class HomeActivity : WorkspaceActivity() {
                         setOnClickListener {
                             isEnabled = false
                             repository.toggle(task) { result ->
-                                if (result.isFailure) showTaskUpdateError(task)
+                                if (result.isFailure) showTaskUpdateError(task, result.exceptionOrNull())
                                 repository.load { loaded ->
                                     loaded.onSuccess { tasks = it; render(); renderCalendar() }
                                 }
@@ -808,15 +835,18 @@ open class HomeActivity : WorkspaceActivity() {
     private fun selectCategory() {
         selectedNavigation = 2
         calendarRefresh = null
-        repository.categories { result ->
-            if (isFinishing || isDestroyed || selectedNavigation != 2 || categoryFormOpen) return@categories
-            result.onSuccess { showCategoryScreen(it) }
+        repository.loadHome { result ->
+            if (isFinishing || isDestroyed || selectedNavigation != 2 || categoryFormOpen ||
+                AccountSession.current(this) !== session) return@loadHome
+            result.onSuccess {
+                applyHomeContent(it)
+                showCategoryScreen(it.categories)
+            }
                 .onFailure { toast("Không thể tải danh mục.") }
         }
     }
 
     private fun showCategoryScreen(names: List<WorkspaceCategory>) {
-        updateCategoryOptions(names)
         val bg = Color.rgb(246, 247, 251); val white = Color.WHITE
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg) }
         val scroll = ScrollView(this)
@@ -832,6 +862,16 @@ open class HomeActivity : WorkspaceActivity() {
         content.addView(label("${names.size} danh mục · ${tasks.size} công việc", 14f, muted).apply {
             setPadding(0, dp(24), 0, dp(26))
         })
+        if (lockedCategoryIds.isNotEmpty()) {
+            content.addView(Button(this).apply {
+                setText(R.string.category_shared_locked)
+                isAllCaps = false
+                setTextColor(brand)
+                background = rounded(white, 18, Color.rgb(218, 222, 234))
+                minHeight = dp(48)
+                setOnClickListener { sharing.showVerificationRequired() }
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        }
         val grid = android.widget.GridLayout(this).apply { columnCount = 2; useDefaultMargins = false }
         names.forEachIndexed { index, item ->
             val name = item.name
@@ -900,14 +940,11 @@ open class HomeActivity : WorkspaceActivity() {
     }
 
     private fun showCategoryActions(item: WorkspaceCategory) {
-        fun refreshCategories() {
-            refreshTasks()
-            if (selectedNavigation == 2 && !categoryFormOpen) selectCategory()
-        }
-        categorySettings.show(item, ::refreshCategories) {
+        if (!requireCategoryAccess(item.ref.id, item.role != "OWNER")) return
+        categorySettings.show(item, ::refreshTasks) {
             if (category == item.ref) selectHomeCategory(null)
-            refreshCategories()
-        }
+            refreshTasks()
+        }?.let { categoryDialogs[it] = item.ref.id }
     }
 
     private fun showAddCategoryScreen() {
@@ -1024,33 +1061,47 @@ open class HomeActivity : WorkspaceActivity() {
     }
 
     private fun showTaskDetail(task: HomeTask) {
+        if (!requireCategoryAccess(task.categoryId, task.isCategoryShared)) return
         taskDetailDialog?.dialog?.dismiss()
         taskDetailDialog = TaskDetailDialog.show(this, task, repository,
             onEdit = ::editTask,
             onDelete = { dialog, current -> confirmDelete(current) { dialog.dismiss() } },
             onChanged = { refreshTasks() },
+            onVerificationRequired = sharing::showVerificationRequired,
             onDismissed = { if (taskDetailDialog?.dialog === it) taskDetailDialog = null })
+    }
+
+    private fun requireCategoryAccess(categoryId: String, knownShared: Boolean = false): Boolean {
+        if (categoryId in lockedCategoryIds || knownShared && auth.user?.emailVerified != true) {
+            sharing.showVerificationRequired()
+            return false
+        }
+        return true
     }
 
     private fun editTask(task: HomeTask?) {
         if (task == null) {
             val target = category
+            if (target != null && !requireCategoryAccess(target.id)) return
             if (target != null && !categoryWritable) return
             startActivity(Intent(this, AddTaskActivity::class.java).apply {
             })
             return
         }
-        if (!task.canEdit) return
-        EditTaskDialog.show(this, task, repository,
+        if (!requireCategoryAccess(task.categoryId, task.isCategoryShared) || !task.canEdit) return
+        val dialog = EditTaskDialog.show(this, task, repository,
             onDelete = { dialog -> confirmDelete(task) { dialog.dismiss() } },
+            onVerificationRequired = sharing::showVerificationRequired,
             onSaved = { refreshTasks() })
+        categoryDialogs[dialog] = task.categoryId
     }
     private fun confirmDelete(task: HomeTask, onDeleted: () -> Unit = {}) {
-        if (!task.canEdit) return
-        DeleteTaskDialog.show(this, task, repository) {
+        if (!requireCategoryAccess(task.categoryId, task.isCategoryShared) || !task.canEdit) return
+        val dialog = DeleteTaskDialog.show(this, task, repository, sharing::showVerificationRequired) {
             onDeleted()
             refreshTasks()
         }
+        categoryDialogs[dialog] = task.categoryId
     }
 
     private fun refreshTasks() {
@@ -1058,20 +1109,26 @@ open class HomeActivity : WorkspaceActivity() {
             if (isFinishing || isDestroyed || AccountSession.current(this) !== session) return@loadHome
             result.fold({
                 applyHomeContent(it)
-                render()
-                calendarRefresh?.invoke()
-                searchRefresh?.invoke()
+                renderCurrentTasks()
             }, { failed = true; toast("Không thể tải lại công việc.") })
         }
     }
 
+    private fun renderCurrentTasks() {
+        render()
+        if (selectedNavigation == 2 && !categoryFormOpen) showCategoryScreen(categoryOptions)
+        calendarRefresh?.invoke()
+        searchRefresh?.invoke()
+    }
+
     private fun changed(task: HomeTask, result: Result<Unit>) {
         if (isFinishing || isDestroyed) return
-        if (result.isFailure) showTaskUpdateError(task)
+        if (result.isFailure) showTaskUpdateError(task, result.exceptionOrNull())
         reload()
     }
 
-    private fun showTaskUpdateError(task: HomeTask) {
+    private fun showTaskUpdateError(task: HomeTask, error: Throwable?) {
+        if (sharing.showVerificationFailure(error)) return
         val message = "Không thể cập nhật công việc. Vui lòng thử lại."
         if (task.workspaceUid != null) workspaceDialogs.notice(message, error = true) else toast(message)
     }
@@ -1247,7 +1304,9 @@ open class HomeActivity : WorkspaceActivity() {
                                 selectionMode = false
                                 refreshTasks()
                                 reminderRefresh?.invoke()
-                            }.onFailure { toast("Không thể hủy một số lịch nhắc.") }
+                            }.onFailure {
+                                if (!sharing.showVerificationFailure(it)) toast("Không thể hủy một số lịch nhắc.")
+                            }
                         }
                     }
                     .show()
@@ -1301,7 +1360,7 @@ open class HomeActivity : WorkspaceActivity() {
                         if (isFinishing || isDestroyed) return@toggle
 
                         if (result.isFailure) {
-                            showTaskUpdateError(task)
+                            showTaskUpdateError(task, result.exceptionOrNull())
                         }
 
                         repository.load { loadResult ->
@@ -1666,6 +1725,7 @@ open class HomeActivity : WorkspaceActivity() {
                                 text = "Khôi phục"; textSize = 13f; setTextColor(brand); gravity = Gravity.CENTER
                                 setPadding(dp(12), dp(8), dp(12), dp(8)); isClickable = true; isFocusable = true
                                 setOnClickListener {
+                                    if (!requireCategoryAccess(item.categoryId, item.role != "OWNER")) return@setOnClickListener
                                     fun restoreItem(name: String?, finish: ((String?) -> Unit)? = null) {
                                         repository.trashAction(item, false, name) { restored ->
                                             if (!trashIsCurrent()) return@trashAction
@@ -1676,6 +1736,7 @@ open class HomeActivity : WorkspaceActivity() {
                                                 workspaceDialogs.notice("Đã khôi phục " +
                                                     if (item.entityType == "CATEGORY") "danh mục." else "công việc.")
                                             }.onFailure {
+                                                if (sharing.showVerificationFailure(it, { finish?.invoke(null) })) return@onFailure
                                                 val message = it.message ?: "Không thể khôi phục mục này."
                                                 if (finish != null) finish(message)
                                                 else workspaceDialogs.notice(message, error = true)
@@ -1685,6 +1746,7 @@ open class HomeActivity : WorkspaceActivity() {
                                     if (item.entityType == "CATEGORY") {
                                         workspaceDialogs.form("Khôi phục danh mục", "Tên danh mục", "Khôi phục",
                                             value = item.title, maxLength = 100) { name, finish -> restoreItem(name, finish) }
+                                            ?.let { categoryDialogs[it] = item.categoryId }
                                     } else restoreItem(null)
                                 }
                             }
@@ -1692,6 +1754,7 @@ open class HomeActivity : WorkspaceActivity() {
                                 text = "Xóa vĩnh viễn"; textSize = 13f; setTextColor(danger); gravity = Gravity.CENTER
                                 setPadding(dp(12), dp(8), dp(4), dp(8)); isClickable = true; isFocusable = true
                                 setOnClickListener {
+                                    if (!requireCategoryAccess(item.categoryId)) return@setOnClickListener
                                     workspaceDialogs.confirm(
                                         "Xóa vĩnh viễn?",
                                         item.title + "\nsẽ bị xóa vĩnh viễn. Không thể hoàn tác.",
@@ -1702,10 +1765,12 @@ open class HomeActivity : WorkspaceActivity() {
                                                     trashRefresh?.refresh()
                                                     workspaceDialogs.notice("Đã lưu yêu cầu xóa vĩnh viễn để đồng bộ.")
                                                 }.onFailure {
-                                                    workspaceDialogs.notice(it.message ?: "Không thể xóa mục này.", error = true)
+                                                    if (!sharing.showVerificationFailure(it)) {
+                                                        workspaceDialogs.notice(it.message ?: "Không thể xóa mục này.", error = true)
+                                                    }
                                                 }
                                             }
-                                        })
+                                        })?.let { categoryDialogs[it] = item.categoryId }
                                 }
                             }
                             actions.addView(restore)

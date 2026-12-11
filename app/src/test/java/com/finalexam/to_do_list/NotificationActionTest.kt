@@ -89,6 +89,7 @@ class NotificationActionTest : DatabaseTestBase() {
         task(taskId)
         user(editor)
         user(viewer)
+        execute("UPDATE users SET email_verified=1")
         member(editor, role = "EDITOR")
         member(viewer, role = "VIEWER")
         for (account in listOf(uid, editor, viewer)) {

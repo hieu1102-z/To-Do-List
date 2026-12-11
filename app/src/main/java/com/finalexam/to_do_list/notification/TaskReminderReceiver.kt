@@ -6,6 +6,7 @@ import android.content.Intent
 import com.finalexam.to_do_list.model.repository.AccountSession
 import com.finalexam.to_do_list.model.repository.AccountWorkspace
 import com.finalexam.to_do_list.model.repository.rows
+import com.finalexam.to_do_list.model.repository.string
 import java.util.concurrent.Executors
 
 class TaskReminderReceiver : BroadcastReceiver() {
@@ -17,12 +18,13 @@ class TaskReminderReceiver : BroadcastReceiver() {
         ) {
             if (!NotificationPreferences.isEnabled(context)) return
             val row = store.sql.rows("""
-                SELECT t.title,m.role FROM task_reminders r JOIN tasks t ON t.id=r.task_id
+                SELECT t.title,t.category_id,m.role FROM task_reminders r JOIN tasks t ON t.id=r.task_id
                 JOIN categories c ON c.id=t.category_id
                 JOIN category_members m ON m.category_id=c.id AND m.user_uid=r.user_uid
                 WHERE r.task_id=? AND r.user_uid=? AND r.remind_at=? AND r.is_enabled=1 AND r.deleted_at IS NULL
                   AND t.deleted_at IS NULL AND c.deleted_at IS NULL AND t.is_done=0 AND m.status='ACTIVE'
             """.trimIndent(), taskId, store.uid, scheduledAt).firstOrNull() ?: return
+            if (store.isCategoryLocked(row.string("category_id"))) return
             val title = row["title"] as? String ?: return
             val role = row["role"]
             if (isCurrentAccount()) {

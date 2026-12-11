@@ -22,6 +22,7 @@ import com.finalexam.to_do_list.model.local.AppDatabase
 import com.finalexam.to_do_list.notification.AccountInvitationAlerts
 import com.finalexam.to_do_list.notification.AccountReminders
 import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.FirebaseFirestoreSettings
@@ -147,6 +148,37 @@ object WorkspaceSync {
         }
     }
 
+    internal fun verificationUpdated(context: Context, session: AccountSession) {
+        val appContext = context.applicationContext
+        scope.launch {
+            if (AccountSession.current(appContext) !== session) return@launch
+            val runner = getCoordinator(appContext, session)
+            if (runner != null) {
+                runner.verificationUpdated(forceRefresh = true)
+                schedule(appContext, session, System.currentTimeMillis(), ExistingWorkPolicy.KEEP)
+            } else {
+                changed()
+                reconcileVerificationReminders(appContext, session)
+            }
+        }
+    }
+
+    private suspend fun reconcileVerificationReminders(context: Context, session: AccountSession) {
+        withContext(Dispatchers.IO) {
+            try {
+                if (AccountSession.current(context) === session) {
+                    AccountSession.access(context, session) { AccountReminders.reconcile(context, this) }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                if (AccountSession.current(context) === session) {
+                    WorkspaceTiming.record("verification_reminders_failed", code = "LOCAL_SYNC")
+                }
+            }
+        }
+    }
+
     internal fun invitationRefreshes(context: Context, session: AccountSession): Flow<Long> =
         getCoordinator(context.applicationContext, session)?.invitationRefreshes ?: flowOf(0L)
 
@@ -164,6 +196,7 @@ object WorkspaceSync {
         coordinator?.close()
         val runner = Coordinator(context, session, firebase)
         coordinator = runner
+        runner.observeVerification()
         val lifecycle = ProcessLifecycleOwner.get().lifecycle
         if (!observing) {
             observing = true
@@ -233,7 +266,13 @@ object WorkspaceSync {
         private val firebase: FirebaseApp
     ) {
         val invitationRefreshes = MutableStateFlow(0L)
+        private val auth = FirebaseAuth.getInstance(firebase)
         private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        private var verification: Boolean? = null
+        @Volatile private var verificationGeneration = 0
+        private val verificationListener = FirebaseAuth.IdTokenListener {
+            scope.launch { verificationUpdated() }
+        }
         private var foreground = false
         private var currentNetwork: Network? = null
         private var validated = false
@@ -259,10 +298,32 @@ object WorkspaceSync {
         private val remote = WorkspaceRemote(firebase, session.uid, ::active)
         private val pass = WorkspaceSyncPass(storage, remote,
             ::active, ::internetAvailable, ::localChanged, { AccountReminders.reconcile(context, this) },
-            { uploadRequested })
+            { uploadRequested }, verificationGeneration = { verificationGeneration })
 
         private fun active() = AccountSession.current(context) === session
         private fun internetAvailable() = connectivity.getNetworkCapabilities(connectivity.activeNetwork).hasInternet()
+        private fun emailVerified() = AuthRepository.get(context).user?.takeIf { it.uid == session.uid }?.emailVerified == true
+
+        fun observeVerification() {
+            auth.addIdTokenListener(verificationListener)
+        }
+
+        fun verificationUpdated(forceRefresh: Boolean = false) {
+            if (closed || !active()) return
+            val verified = emailVerified()
+            val previous = verification
+            if (!forceRefresh && previous == verified) return
+            verification = verified
+            verificationGeneration++
+            if (!verified) AccountInvitationAlerts.reconcile(context, session, emptyList())
+            changed()
+            invitationRefreshes.value++
+            resetWatches()
+            refreshWatches()
+            scope.launch { reconcileVerificationReminders(context, session) }
+            submit(WorkspaceSyncDemand(repair = previous != null && previous != verified,
+                verificationRefreshed = true, refreshInvitations = verified))
+        }
 
         fun startWork() {
             if (workStarted) return
@@ -316,6 +377,10 @@ object WorkspaceSync {
             validated = false
             timer?.cancel()
             timer = null
+            resetWatches()
+        }
+
+        private fun resetWatches() {
             signalTimer?.cancel()
             signalTimer = null
             signals = WorkspaceSyncDemand()
@@ -329,6 +394,7 @@ object WorkspaceSync {
 
         fun close() {
             closed = true
+            auth.removeIdTokenListener(verificationListener)
             leaveForeground()
             runner?.cancel()
             waiters.forEach { it.complete(null) }
@@ -396,16 +462,24 @@ object WorkspaceSync {
         }
 
         private suspend fun checkInvitationNotifications() {
-            if (!active() || !internetAvailable() || AuthRepository.get(context).user?.emailVerified != true) return
+            if (!active() || !internetAvailable() || !emailVerified()) return
+            val generation = verificationGeneration
             val rows = try {
                 withContext(Dispatchers.IO) { remote.pages("INBOX") }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if (active()) WorkspaceTiming.record("invitation_check_failed", code = error.businessCode())
+                if (active()) {
+                    if (error.businessCode() == "EMAIL_NOT_VERIFIED" && generation == verificationGeneration) {
+                        AccountInvitationAlerts.reconcile(context, session, emptyList())
+                    }
+                    WorkspaceTiming.record("invitation_check_failed", code = error.businessCode())
+                }
                 return
             }
-            AccountInvitationAlerts.reconcile(context, session, rows)
+            if (active() && emailVerified() && generation == verificationGeneration) {
+                AccountInvitationAlerts.reconcile(context, session, rows)
+            }
         }
 
         private fun scheduleForeground() {
@@ -435,12 +509,13 @@ object WorkspaceSync {
                         watchDirty = false
                         val ids = withContext(Dispatchers.IO) {
                             storage.access {
+                                val locked = lockedCategoryIds()
                                 sql.rows("""
                                     SELECT id FROM categories WHERE revision > 0
                                     UNION SELECT category_id AS id FROM sync_queue WHERE actor_uid = ?
                                     AND entity_type = 'CATEGORY' AND action = 'DELETE' AND dispatched = 1
                                     AND status IN ('PENDING', 'SENDING', 'FAILED')
-                                """.trimIndent(), uid).map { it.string("id") }
+                                """.trimIndent(), uid).map { it.string("id") }.filterNot { it in locked }
                             }
                         }
                         if (generation == watchGeneration && foreground && active()) watch(ids, generation)

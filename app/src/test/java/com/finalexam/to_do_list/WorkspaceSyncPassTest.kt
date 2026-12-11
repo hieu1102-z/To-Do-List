@@ -129,6 +129,111 @@ class WorkspaceSyncPassTest {
         assertEquals(listOf("PROFILE", "LIST", "LIST", "SNAPSHOT"), remote.events)
     }
 
+    @Test fun locksOnlySharedSync() = withStore {
+        val shared = createSyncedCategory("Shared")
+        val personal = createSyncedCategory("Personal")
+        updateCategory(categories().first { it.ref.id == shared }, "Shared draft", null, null)
+        updateCategory(categories().first { it.ref.id == personal }, "Personal edit", null, null)
+        val otherLocked = uuid()
+        val lockedItems = listOf(shared, otherLocked).map { mapOf("id" to it, "access" to "EMAIL_NOT_VERIFIED") }
+        var verified = false
+        val remote = FakeRemote(lockedItems + metadata(personal, 2)) { cid ->
+            if (cid == shared) check(verified)
+            serverSnapshot(cid, 2)
+        }
+        remote.upload = { request ->
+            if (request["category_id"] == shared && !verified) {
+                throw WorkspaceRequestError("EMAIL_NOT_VERIFIED", categoryLocked = true)
+            }
+            mapOf("revision" to 2L, "seq" to 2L)
+        }
+        val pass = syncPass(remote)
+
+        assertNull(pass.run(WorkspaceSyncDemand()))
+        assertEquals(setOf(shared, otherLocked), serverLockedCategoryIds())
+        assertEquals("Shared draft", category(shared)?.get("name"))
+        assertEquals(listOf(personal), categories().map { it.ref.id })
+        assertEquals(shared, commands().single()["category_id"])
+        assertEquals(shared, remote.uploads[0]["category_id"])
+        assertEquals(personal, remote.uploads[1]["category_id"])
+        val original = remote.uploads[0]
+
+        verified = true
+        database.users().upsert(UserEntity(uid, "a@example.test", "a@example.test", "A", emailVerified = true))
+        remote.listing = listOf(metadata(shared, 2), metadata(personal, 2), lockedItems[1])
+        assertEquals(10_000L, pass.run(WorkspaceSyncDemand(verificationRefreshed = true)))
+        assertEquals(setOf(otherLocked), serverLockedCategoryIds())
+        assertEquals(2, remote.uploads.size)
+
+        assertNull(pass.run(WorkspaceSyncDemand()))
+        assertEquals(original, remote.uploads.last())
+        assertTrue(commands().isEmpty())
+    }
+
+    @Test fun retainsLockedSnapshot() = withStore {
+        val shared = createSyncedCategory("Previously accessible")
+        val personal = createSyncedCategory("Personal")
+        val remote = FakeRemote(listOf(metadata(shared, 2), metadata(personal, 2))) { cid ->
+            if (cid == shared) throw WorkspaceRequestError("EMAIL_NOT_VERIFIED", categoryLocked = true)
+            serverSnapshot(cid, 2)
+        }
+        val pass = syncPass(remote)
+
+        assertNull(pass.run(WorkspaceSyncDemand()))
+        assertEquals(setOf(shared), serverLockedCategoryIds())
+        assertEquals("Previously accessible", category(shared)?.get("name"))
+        assertEquals(false, needsSnapshot(personal, 2))
+    }
+
+    @Test fun ignoresStaleSnapshot() = withStore {
+        val cid = createSyncedCategory("Previously accessible")
+        markCategoryLocked(cid)
+        var generation = 0
+        val remote = FakeRemote(listOf(metadata(cid, 2))) { id ->
+            if (generation == 0) generation++
+            serverSnapshot(id, 2)
+        }
+        val pass = syncPass(remote, verificationGeneration = { generation })
+
+        assertEquals(10_000L, pass.run(WorkspaceSyncDemand()))
+        assertEquals(setOf(cid), serverLockedCategoryIds())
+        assertTrue(categories().isEmpty())
+
+        assertNull(pass.run(WorkspaceSyncDemand(verificationRefreshed = true)))
+        assertEquals(emptySet<String>(), serverLockedCategoryIds())
+        assertEquals(cid, categories().single().ref.id)
+    }
+
+    @Test fun holdsParticipantQueue() = withStore {
+        val cid = createSyncedCategory("Formerly shared")
+        val other = createSyncedCategory("Personal")
+        database.users().upsert(UserEntity(uid, "a@example.test", "a@example.test", "A", emailVerified = true))
+        val participant = "${uuid()}/$uid"
+        enqueue(cid, "PARTICIPANT", participant, "CREATE", 0)
+        enqueue(cid, "PARTICIPANT", participant, "WITHDRAW", 0)
+        enqueue(other, "TASK", uuid(), "UPDATE", 1)
+        val remote = FakeRemote(listOf(metadata(cid, 1), metadata(other, 2))) { serverSnapshot(it, 2) }
+        remote.upload = {
+            if (it["category_id"] == cid) throw WorkspaceRequestError("EMAIL_NOT_VERIFIED")
+            mapOf("revision" to 2L, "seq" to 2L)
+        }
+        val pass = syncPass(remote)
+
+        assertNull(pass.run(WorkspaceSyncDemand()))
+        assertEquals(emptySet<String>(), serverLockedCategoryIds())
+        assertEquals("EMAIL_NOT_VERIFIED", commands().first()["last_error"])
+        assertEquals(listOf(cid, other), remote.uploads.map { it["category_id"] })
+        assertEquals(setOf(cid, other), categories().map { it.ref.id }.toSet())
+        val original = remote.uploads.first()
+
+        remote.upload = { mapOf("revision" to 2L, "seq" to 2L) }
+        assertNull(pass.run(WorkspaceSyncDemand(verificationRefreshed = true)))
+        assertEquals(original, remote.uploads[2])
+        assertEquals("WITHDRAW", remote.uploads[3]["kind"])
+        assertEquals(2L, remote.uploads[3]["base_revision"])
+        assertTrue(commands().isEmpty())
+    }
+
     @Test fun revokedSessionKeepsCommand() = withStore {
         createSyncedCategory("Original")
         updateCategory(categories().single(), "Optimistic", null, null)
@@ -183,10 +288,11 @@ class WorkspaceSyncPassTest {
         active: () -> Boolean = { true },
         online: () -> Boolean = { true },
         now: () -> Long = { 10_000L },
-        onLocalChange: () -> Unit = {}
+        onLocalChange: () -> Unit = {},
+        verificationGeneration: () -> Int = { 0 }
     ) = WorkspaceSyncPass(object : WorkspaceSyncStorage {
         override fun <T> access(work: AccountWorkspace.() -> T): T = this@syncPass.work()
-    }, remote, active, online, onLocalChange, now = now)
+    }, remote, active, online, onLocalChange, now = now, verificationGeneration = verificationGeneration)
 
     private fun metadata(cid: String, seq: Long): Row = mapOf("id" to cid, "role" to "OWNER", "server_seq" to seq)
 
@@ -209,6 +315,7 @@ class WorkspaceSyncPassTest {
         override fun pages(kind: String, fields: Row): List<Row> {
             events += kind
             assertEquals(true, fields["include_sync_metadata"])
+            assertEquals(true, fields["include_locked"])
             return listing
         }
 

@@ -26,7 +26,8 @@ internal class WorkspaceRequestError(
     val code: String,
     val retryAfterMillis: Long? = null,
     val isTransportFailure: Boolean = false,
-    cause: Throwable? = null
+    cause: Throwable? = null,
+    val categoryLocked: Boolean = false
 ) : IOException(code, cause)
 
 internal fun Throwable.businessCode(): String = when (this) {
@@ -122,7 +123,9 @@ internal class WorkspaceHttp(
                         resultSeq = result.optionalLong("seq") ?: requestedSeq
                         return result
                     }
-                    throw WorkspaceRequestError(errorCode(status, payload), retryAfter)
+                    val code = errorCode(status, payload)
+                    throw WorkspaceRequestError(code, retryAfter,
+                        categoryLocked = code == "EMAIL_NOT_VERIFIED" && payload?.opt("category_locked") == true)
                 }
             } catch (error: WorkspaceRequestError) {
                 resultCode = error.code

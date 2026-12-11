@@ -143,6 +143,30 @@ class TaskRemindersTest : DatabaseTestBase() {
         assertEquals(at, alarms.scheduledAlarms.single().triggerAtMs)
     }
 
+    @Test fun locksSharedReminders() {
+        val at = reminder()
+        execute("UPDATE users SET email_verified=1 WHERE uid=?", uid)
+        user("shared-viewer")
+        member("shared-viewer", role = "VIEWER")
+        reconcile()
+        val store = AccountWorkspace(uid, database)
+        TaskReminderReceiver.deliver(context, store, "task", at) { true }
+        assertNotNull(notifications.getNotification(uid, "task".hashCode()))
+
+        execute("UPDATE users SET email_verified=0 WHERE uid=?", uid)
+        store.rememberUnverifiedCategoryLocks()
+        reconcile()
+        TaskReminderReceiver.deliver(context, store, "task", at) { true }
+        assertTrue(alarms.scheduledAlarms.isEmpty())
+        assertNull(notifications.getNotification(uid, "task".hashCode()))
+        assertEquals(1, count("task_reminders"))
+
+        execute("UPDATE users SET email_verified=1 WHERE uid=?", uid)
+        store.clearCategoryLock(category)
+        reconcile()
+        assertEquals(at, alarms.scheduledAlarms.single().triggerAtMs)
+    }
+
     @Test fun replacesLegacy() {
         val at = reminder()
         val legacyIntent = Intent(context, TaskReminderReceiver::class.java).apply {

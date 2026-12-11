@@ -284,6 +284,17 @@ class RegistrationTest {
         assertNull(repo.user)
     }
 
+    @Test fun reloadsStaleVerification() {
+        gateway.currentUser = AuthUser("uid", "user@example.com", emailVerified = true)
+        val model = RegisterViewModel(repo, verificationOnly = true)
+
+        model.refreshVerification()
+
+        assertEquals(1, gateway.reloads)
+        assertEquals(VerificationNotice.NOT_VERIFIED, (model.state.value as RegisterState.Created).notice)
+        assertFalse(cached.single().emailVerified)
+    }
+
     @Test fun firebaseRegistrationErrorsAreMapped() {
         assertSame(AuthFailure.EMAIL_IN_USE, FirebaseEmailAuthGateway.mapFailure(FirebaseAuthException("ERROR_EMAIL_ALREADY_IN_USE", "detail")))
         assertSame(AuthFailure.WEAK_PASSWORD, FirebaseEmailAuthGateway.mapFailure(FirebaseAuthException("ERROR_WEAK_PASSWORD", "detail")))

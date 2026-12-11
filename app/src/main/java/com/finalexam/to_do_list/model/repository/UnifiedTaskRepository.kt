@@ -9,7 +9,11 @@ import com.finalexam.to_do_list.model.local.relation.TrashTask
 import com.finalexam.to_do_list.notification.AccountReminders
 import java.util.concurrent.Executors
 
-internal data class HomeContent(val tasks: List<HomeTask>, val categories: List<WorkspaceCategory>)
+internal data class HomeContent(
+    val tasks: List<HomeTask>,
+    val categories: List<WorkspaceCategory>,
+    val lockedCategoryIds: Set<String> = emptySet()
+)
 
 class UnifiedTaskRepository private constructor(private val context: Context) {
     private val executor = Executors.newSingleThreadExecutor()
@@ -18,6 +22,9 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
     val currentUid get() = AccountSession.current(context)?.uid
     private val now get() = System.currentTimeMillis()
 
+    private fun hasVerifiedEmail(session: AccountSession) =
+        AuthRepository.get(context).user?.let { it.uid == session.uid && it.emailVerified } == true
+
     private fun <T> account(
         uid: String?, mutate: Boolean = false, callback: (Result<T>) -> Unit,
         savedReminder: (T) -> Pair<String, Long>? = { null }, work: AccountWorkspace.() -> T
@@ -25,6 +32,7 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
         val session = AccountSession.current(context)?.takeIf { it.uid == uid }
             ?: return callback(Result.failure(AuthFailure.SESSION_REQUIRED))
         executor.execute {
+            val verifiedAtRead = hasVerifiedEmail(session)
             val result = runCatching {
                 AccountSession.access(context, session) {
                     if (!mutate) work() else {
@@ -39,7 +47,12 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
                 }
             }
             main.post {
-                callback(if (AccountSession.current(context) === session) result else Result.failure(AuthFailure.CANCELLED))
+                when {
+                    AccountSession.current(context) !== session -> callback(Result.failure(AuthFailure.CANCELLED))
+                    !mutate && result.isSuccess && verifiedAtRead != hasVerifiedEmail(session) ->
+                        account(uid, callback = callback, work = work)
+                    else -> callback(result)
+                }
             }
         }
     }
@@ -47,9 +60,20 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
     fun load(callback: (Result<List<HomeTask>>) -> Unit) = account(currentUid, callback = callback) { home() }
 
     internal fun loadHome(callback: (Result<HomeContent>) -> Unit) =
-        account(currentUid, callback = callback) { HomeContent(home(), categories()) }
+        account(currentUid, callback = callback) {
+            val locked = lockedCategoryIds()
+            HomeContent(home(locked), categories(locked), locked)
+        }
 
     fun categories(callback: (Result<List<WorkspaceCategory>>) -> Unit) = account(currentUid, callback = callback) { categories() }
+
+    internal fun categoryLocked(categoryId: String, callback: (Result<Boolean>) -> Unit) =
+        account(currentUid, callback = callback) { isCategoryLocked(categoryId) }
+
+    internal fun lockedReminderTask(taskId: String, callback: (Result<Boolean>) -> Unit) =
+        account(currentUid, callback = callback) {
+            database.tasks().findIncludingDeleted(taskId)?.let { isCategoryLocked(it.categoryId) } == true
+        }
 
     fun start() {
         currentUid?.let { uid ->
@@ -151,6 +175,7 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
         val uid = currentUid
         account(uid, true, callback) {
             tasks.filter { it.workspaceUid == uid }.forEach {
+                requireCategoryAccess(it.categoryId)
                 check(role(it.categoryId) != null)
                 writeTaskReminder(it.categoryId, it.id, null, now)
             }
@@ -163,6 +188,7 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
     fun subtasks(task: HomeTask, callback: (Result<List<SubtaskEntity>>) -> Unit) {
         val uid = task.workspaceUid
         account(uid, callback = callback) {
+            requireCategoryAccess(task.categoryId)
             check(role(task.categoryId) != null && category(task.categoryId)?.get("deleted_at") == null)
             database.tasks().subtasks(task.id)
         }
@@ -195,6 +221,7 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
     fun participant(task: HomeTask, callback: (Result<Unit>) -> Unit) {
         val uid = task.workspaceUid ?: return
         account(uid, true, callback) {
+            requireVerifiedEmail()
             editable(task, false)
             val row = sql.rows("SELECT * FROM task_participants WHERE task_id=? AND user_uid=?", task.id, uid).firstOrNull()
             if (row == null) {
@@ -218,23 +245,35 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
     }
 
     internal fun cachedMembers(category: WorkspaceCategory, callback: (Result<WorkspaceMembers>) -> Unit) =
-        account(category.ref.workspace.uid, callback = callback) { cachedMembers(category.ref.id) }
+        account(category.ref.workspace.uid, callback = callback) {
+            requireVerifiedEmail()
+            requireCategoryAccess(category.ref.id)
+            cachedMembers(category.ref.id)
+        }
 
     internal fun refreshMembers(category: WorkspaceCategory, callback: (Result<WorkspaceMembers>) -> Unit) {
         if (currentUid != category.ref.workspace.uid) return callback(Result.failure(AuthFailure.CANCELLED))
-        online(callback, scheduleSync = false) { it.members(category.ref.id) }
+        onlineSharing(callback, scheduleSync = false) { it.members(category.ref.id) }
     }
 
     internal fun cachedPendingInvitations(category: WorkspaceCategory, callback: (Result<List<WorkspacePendingInvitation>>) -> Unit) =
-        account(category.ref.workspace.uid, callback = callback) { cachedPendingInvitations(category.ref.id) }
+        account(category.ref.workspace.uid, callback = callback) {
+            requireVerifiedEmail()
+            requireCategoryAccess(category.ref.id)
+            cachedPendingInvitations(category.ref.id)
+        }
 
     internal fun refreshPendingInvitations(category: WorkspaceCategory, callback: (Result<List<WorkspacePendingInvitation>>) -> Unit) {
         val uid = category.ref.workspace.uid
         if (currentUid != uid) return callback(Result.failure(AuthFailure.CANCELLED))
         val categoryId = category.ref.id
-        online({ result ->
+        onlineSharing({ result ->
             result.fold({ rows ->
-                account(uid, callback = callback) { replacePendingInvitations(categoryId, rows) }
+                account(uid, callback = callback) {
+                    requireVerifiedEmail()
+                    requireCategoryAccess(categoryId)
+                    replacePendingInvitations(categoryId, rows)
+                }
             }, { error ->
                 if (error.businessCode() == "PERMISSION_DENIED") {
                     account(uid, callback = { callback(Result.failure(it.exceptionOrNull() ?: error)) }) {
@@ -254,7 +293,7 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
         val categoryId = category.ref.id
         val request = mapOf("kind" to "CANCEL", "category_id" to categoryId, "invitation_id" to invite.id,
             "base_revision" to invite.revision, "operation_id" to uuid(), "client_occurred_at" to now)
-        online<Unit>({ result ->
+        onlineSharing<Unit>({ result ->
             result.fold({
                 account(uid, callback = callback) { removePendingInvitation(categoryId, invite.id) }
             }, { callback(Result.failure(it)) })
@@ -266,8 +305,26 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
     internal fun sharing(categoryId: String, callback: (Result<Boolean>) -> Unit) {
         val uid = currentUid ?: return callback(Result.success(false))
         account(uid, callback = callback) {
+            requireVerifiedEmail()
+            requireCategoryAccess(categoryId)
             categoryId != defaultCategoryId(uid) && category(categoryId)?.long("revision")?.let { it > 0 } == true &&
                 commands().none { it["category_id"] == categoryId }
+        }
+    }
+
+    internal fun <T> onlineSharing(callback: (Result<T>) -> Unit, scheduleSync: Boolean = true, work: (WorkspaceRemote) -> T) {
+        val session = AccountSession.current(context) ?: return callback(Result.failure(AuthFailure.SESSION_REQUIRED))
+        if (!hasVerifiedEmail(session)) return callback(Result.failure(WorkspaceRequestError("EMAIL_NOT_VERIFIED")))
+        online({ result ->
+            if (!scheduleSync && result.exceptionOrNull()?.businessCode() == "EMAIL_NOT_VERIFIED") {
+                WorkspaceSync.request(context, session, discover = true)
+            }
+            callback(if (result.isSuccess && !hasVerifiedEmail(session)) {
+                Result.failure(WorkspaceRequestError("EMAIL_NOT_VERIFIED"))
+            } else result)
+        }, scheduleSync) { remote ->
+            if (!hasVerifiedEmail(session)) throw WorkspaceRequestError("EMAIL_NOT_VERIFIED")
+            work(remote)
         }
     }
 
@@ -297,6 +354,10 @@ class UnifiedTaskRepository private constructor(private val context: Context) {
         val uid = currentUid ?: return
         account(uid, true, callback) {
             val command = commands().firstOrNull { it["operation_id"] == operationId && it["status"] == "REJECTED" }
+            command?.let {
+                if (it["entity_type"] == "PARTICIPANT") requireVerifiedEmail()
+                requireCategoryAccess(it.string("category_id"))
+            }
             check(command == null || envelope(command)["kind"] != "ENSURE_DEFAULT_CATEGORY") { "Danh mục mặc định còn công việc chờ đồng bộ." }
             sql.execSQL("DELETE FROM sync_queue WHERE actor_uid=? AND operation_id=? AND status='REJECTED'", arrayOf(uid, operationId))
         }
@@ -333,6 +394,7 @@ private fun AccountWorkspace.setTaskCompletion(task: Row, done: Boolean) {
 internal class ReminderTimeElapsed : IllegalArgumentException()
 
 internal fun AccountWorkspace.writeTaskReminder(cid: String, taskId: String, at: Long?, submittedAt: Long): Pair<String, Long>? {
+    requireCategoryAccess(cid)
     if (at != null && at <= submittedAt) throw ReminderTimeElapsed()
     val prior = sql.rows("SELECT * FROM task_reminders WHERE task_id=? AND user_uid=?", taskId, uid).firstOrNull()
     if (at == null) {
